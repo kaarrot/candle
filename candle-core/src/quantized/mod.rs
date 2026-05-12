@@ -29,6 +29,12 @@ mod cuda {
 
 #[cfg(target_feature = "neon")]
 pub mod neon;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+mod q4k_repack;
 #[cfg(target_feature = "simd128")]
 pub mod simd128;
 pub mod utils;
@@ -55,6 +61,12 @@ fn as_t_slice<T>(data: Cow<'_, [u8]>) -> &[T] {
 pub struct QTensor {
     storage: QStorage,
     shape: Shape,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    repacked_q4k_x8: Option<std::sync::Arc<q4k_repack::RepackedQ4Kx8>>,
 }
 
 impl Device {
@@ -478,7 +490,41 @@ impl QTensor {
     pub fn new<S: Into<Shape>>(storage: QStorage, shape: S) -> Result<Self> {
         let shape = shape.into();
         check_shape(&shape, storage.block_size())?;
-        Ok(Self { storage, shape })
+        let qtensor = Self {
+            storage,
+            shape,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                target_feature = "fma"
+            ))]
+            repacked_q4k_x8: None,
+        };
+        qtensor.with_repacked_q4k_x8()
+    }
+
+    fn with_repacked_q4k_x8(self) -> Result<Self> {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        ))]
+        {
+            let mut qtensor = self;
+            if std::env::var_os("CANDLE_DISABLE_Q4K_REPACK").is_none() {
+                qtensor.repacked_q4k_x8 = q4k_repack::RepackedQ4Kx8::maybe_from_qtensor(&qtensor)?
+                    .map(std::sync::Arc::new);
+            }
+            Ok(qtensor)
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        )))]
+        {
+            Ok(self)
+        }
     }
 
     pub fn quantize(src: &Tensor, dtype: GgmlDType) -> Result<Self> {
@@ -495,10 +541,7 @@ impl QTensor {
         }
         let mut storage = src.device().qzeros(elem_count, dtype)?;
         storage.quantize(&src.storage())?;
-        Ok(Self {
-            storage,
-            shape: shape.clone(),
-        })
+        Self::new(storage, shape.clone())
     }
 
     pub fn quantize_imatrix(
@@ -530,10 +573,7 @@ impl QTensor {
         }
         let mut storage = src.device().qzeros(elem_count, dtype)?;
         storage.quantize_imatrix(&src.storage(), imatrix_weights, n_per_row)?;
-        Ok(Self {
-            storage,
-            shape: shape.clone(),
-        })
+        Self::new(storage, shape.clone())
     }
 
     /// Quantize `src` (currently on the CPU) to a QTensor on `dev`
@@ -573,10 +613,7 @@ impl QTensor {
         // storage is on the `dev`, src is on `cpu`
         let mut storage = dev.qzeros(elem_count, dtype)?;
         storage.quantize_imatrix_onto(&src.storage(), imatrix_weights, n_per_row)?;
-        Ok(Self {
-            storage,
-            shape: shape.clone(),
-        })
+        Self::new(storage, shape.clone())
     }
 
     /// Quantize `src` (currently on the CPU) to a QTensor on `dev`
@@ -601,10 +638,7 @@ impl QTensor {
         // storage is on the `dev`, src is on `cpu`
         let mut storage = dev.qzeros(elem_count, dtype)?;
         storage.quantize_onto(&src.storage())?;
-        Ok(Self {
-            storage,
-            shape: shape.clone(),
-        })
+        Self::new(storage, shape.clone())
     }
 
     pub fn dtype(&self) -> GgmlDType {
@@ -860,7 +894,19 @@ impl crate::CustomOp1 for QTensor {
 impl crate::Module for QMatMul {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
-            Self::QTensor(t) => xs.apply_op1_no_bwd(t.as_ref()),
+            Self::QTensor(t) => {
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "fma"
+                ))]
+                if xs.device().is_cpu() {
+                    if let Some(repacked) = t.repacked_q4k_x8.as_ref() {
+                        return repacked.forward(xs);
+                    }
+                }
+                xs.apply_op1_no_bwd(t.as_ref())
+            }
             Self::Tensor(w) => {
                 let w = match *xs.dims() {
                     [b1, b2, _, _] => w.broadcast_left((b1, b2))?.t()?,

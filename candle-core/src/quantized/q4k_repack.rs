@@ -1,0 +1,528 @@
+use super::k_quants::{BlockQ4K, BlockQ8K, GgmlType, QK_K};
+use super::{as_t_slice, GgmlDType, QTensor};
+use crate::{backend::BackendStorage, CpuStorage, DType, Result, Shape, Storage, Tensor};
+use half::f16;
+use rayon::prelude::*;
+
+#[cfg(target_arch = "x86")]
+use core::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::*;
+
+const X8: usize = 8;
+const K_SCALE_SIZE_X8: usize = 96;
+const Q4K_QS_X8: usize = QK_K * 4;
+
+#[derive(Clone, Debug)]
+#[repr(C)]
+struct BlockQ4Kx8 {
+    d: [f16; X8],
+    dmin: [f16; X8],
+    scales: [u8; K_SCALE_SIZE_X8],
+    qs: [u8; Q4K_QS_X8],
+}
+
+const _: () = assert!(
+    std::mem::size_of::<BlockQ4Kx8>()
+        == std::mem::size_of::<f16>() * 16 + K_SCALE_SIZE_X8 + Q4K_QS_X8
+);
+
+#[derive(Clone, Debug)]
+pub(super) struct RepackedQ4Kx8 {
+    n: usize,
+    k: usize,
+    k_blocks: usize,
+    blocks: Vec<BlockQ4Kx8>,
+}
+
+impl RepackedQ4Kx8 {
+    pub(super) fn maybe_from_qtensor(qtensor: &QTensor) -> Result<Option<Self>> {
+        if qtensor.dtype() != GgmlDType::Q4K || !qtensor.device().is_cpu() {
+            return Ok(None);
+        }
+
+        // QTensor stores the RHS transposed for QMatMul, so the shape is (n, k).
+        let (n, k) = qtensor.shape().dims2()?;
+        if n % X8 != 0 || k % QK_K != 0 {
+            return Ok(None);
+        }
+
+        let k_blocks = k / QK_K;
+        let data = qtensor.data()?;
+        let src = as_t_slice::<BlockQ4K>(data);
+        if src.len() != n * k_blocks {
+            crate::bail!(
+                "unexpected q4k storage length {}, expected {} for shape {:?}",
+                src.len(),
+                n * k_blocks,
+                qtensor.shape()
+            )
+        }
+
+        let mut blocks = Vec::with_capacity((n / X8) * k_blocks);
+        for row_group in 0..n / X8 {
+            let row_base = row_group * X8 * k_blocks;
+            for k_block in 0..k_blocks {
+                let input = [
+                    &src[row_base + k_block],
+                    &src[row_base + k_blocks + k_block],
+                    &src[row_base + 2 * k_blocks + k_block],
+                    &src[row_base + 3 * k_blocks + k_block],
+                    &src[row_base + 4 * k_blocks + k_block],
+                    &src[row_base + 5 * k_blocks + k_block],
+                    &src[row_base + 6 * k_blocks + k_block],
+                    &src[row_base + 7 * k_blocks + k_block],
+                ];
+                blocks.push(BlockQ4Kx8::from_q4k_blocks(input));
+            }
+        }
+
+        Ok(Some(Self {
+            n,
+            k,
+            k_blocks,
+            blocks,
+        }))
+    }
+
+    pub(super) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let (storage, layout) = xs.storage_and_layout();
+        if !layout.is_contiguous() {
+            crate::bail!("input tensor is not contiguous {layout:?}")
+        }
+        let src_shape = layout.shape();
+        if src_shape.rank() < 2 {
+            crate::bail!("input tensor has only one dimension {layout:?}")
+        }
+
+        let mut dst_shape = src_shape.dims().to_vec();
+        let last_k = dst_shape.pop().unwrap();
+        if last_k != self.k {
+            crate::bail!(
+                "input tensor {layout:?} incompatible with repacked q4k {:?}",
+                Shape::from((self.n, self.k))
+            )
+        }
+        dst_shape.push(self.n);
+        let dst_shape = Shape::from(dst_shape);
+        let m = dst_shape.elem_count() / self.n;
+
+        let storage = match &*storage {
+            Storage::Cpu(storage) => storage,
+            _ => crate::bail!("Invalid storage"),
+        };
+
+        match storage.dtype() {
+            DType::F32 => {
+                let slice = storage.as_slice::<f32>()?;
+                let slice =
+                    &slice[layout.start_offset()..layout.start_offset() + src_shape.elem_count()];
+                let q8 = quantize_lhs_f32(slice, m, self.k, self.k_blocks);
+                let mut dst = vec![0f32; dst_shape.elem_count()];
+                self.matmul_q8(&q8, m, &mut dst);
+                Ok(crate::tensor::from_storage(
+                    Storage::Cpu(CpuStorage::F32(dst)),
+                    dst_shape,
+                    crate::op::BackpropOp::none(),
+                    false,
+                ))
+            }
+            DType::F16 => {
+                let slice = storage.as_slice::<f16>()?;
+                let slice =
+                    &slice[layout.start_offset()..layout.start_offset() + src_shape.elem_count()];
+                let q8 = quantize_lhs_f16(slice, m, self.k, self.k_blocks);
+                let mut dst = vec![0f32; dst_shape.elem_count()];
+                self.matmul_q8(&q8, m, &mut dst);
+                let dst = dst.into_iter().map(f16::from_f32).collect::<Vec<_>>();
+                Ok(crate::tensor::from_storage(
+                    Storage::Cpu(CpuStorage::F16(dst)),
+                    dst_shape,
+                    crate::op::BackpropOp::none(),
+                    false,
+                ))
+            }
+            _ => crate::bail!("Expected f32/f16"),
+        }
+    }
+
+    fn matmul_q8(&self, q8: &[BlockQ8K], m: usize, dst: &mut [f32]) {
+        debug_assert_eq!(q8.len(), m * self.k_blocks);
+        debug_assert_eq!(dst.len(), m * self.n);
+
+        let groups_per_row = self.n / X8;
+        dst.par_chunks_mut(X8)
+            .enumerate()
+            .with_min_len(16)
+            .for_each(|(chunk_idx, dst)| {
+                let row_idx = chunk_idx / groups_per_row;
+                let group_idx = chunk_idx % groups_per_row;
+                let q8_row = &q8[row_idx * self.k_blocks..(row_idx + 1) * self.k_blocks];
+                let blocks =
+                    &self.blocks[group_idx * self.k_blocks..(group_idx + 1) * self.k_blocks];
+                unsafe { dot_q4k_q8k_x8(blocks, q8_row, dst) };
+            });
+    }
+}
+
+impl BlockQ4Kx8 {
+    // Layout is the q4_Kx8 block form used by llama.cpp's x86 repack kernels:
+    // eight output rows grouped together, with Q4 nibbles interleaved in 8-byte
+    // chunks and scales/mins grouped by sub-block.
+    fn from_q4k_blocks(input: [&BlockQ4K; X8]) -> Self {
+        let mut out = Self {
+            d: [f16::ZERO; X8],
+            dmin: [f16::ZERO; X8],
+            scales: [0u8; K_SCALE_SIZE_X8],
+            qs: [0u8; Q4K_QS_X8],
+        };
+
+        for i in 0..X8 {
+            out.d[i] = input[i].d;
+            out.dmin[i] = input[i].dmin;
+        }
+
+        let interleave = X8;
+        let end = QK_K * 4 / interleave;
+        for i in 0..end {
+            let src_id = i % X8;
+            let src_offset = (i / X8) * interleave;
+            let dst_offset = i * interleave;
+            out.qs[dst_offset..dst_offset + interleave]
+                .copy_from_slice(&input[src_id].qs[src_offset..src_offset + interleave]);
+        }
+
+        let mut s = [0u8; X8];
+        let mut m = [0u8; X8];
+        for i in 0..4 {
+            for j in 0..X8 {
+                s[j] = input[j].scales[i] & 63;
+                m[j] = input[j].scales[i + 4] & 63;
+            }
+            pack_scales_8(&mut out.scales[i * 12..i * 12 + 12], &s, &m);
+        }
+
+        for i in 0..4 {
+            for j in 0..X8 {
+                s[j] = ((input[j].scales[i] & 192) >> 2) | (input[j].scales[i + 8] & 15);
+                m[j] =
+                    ((input[j].scales[i + 4] & 192) >> 2) | ((input[j].scales[i + 8] & 240) >> 4);
+            }
+            let offset = i * 12 + 48;
+            pack_scales_8(&mut out.scales[offset..offset + 12], &s, &m);
+        }
+
+        out
+    }
+}
+
+fn pack_scales_8(dst: &mut [u8], s: &[u8; X8], m: &[u8; X8]) {
+    dst[0] = (s[0] & 63) + ((s[4] & 48) << 2);
+    dst[1] = (s[1] & 63) + ((s[5] & 48) << 2);
+    dst[2] = (s[2] & 63) + ((s[6] & 48) << 2);
+    dst[3] = (s[3] & 63) + ((s[7] & 48) << 2);
+    dst[4] = (m[0] & 63) + ((m[4] & 48) << 2);
+    dst[5] = (m[1] & 63) + ((m[5] & 48) << 2);
+    dst[6] = (m[2] & 63) + ((m[6] & 48) << 2);
+    dst[7] = (m[3] & 63) + ((m[7] & 48) << 2);
+    dst[8] = (s[4] & 15) + ((m[4] & 15) << 4);
+    dst[9] = (s[5] & 15) + ((m[5] & 15) << 4);
+    dst[10] = (s[6] & 15) + ((m[6] & 15) << 4);
+    dst[11] = (s[7] & 15) + ((m[7] & 15) << 4);
+}
+
+fn quantize_lhs_f32(lhs: &[f32], m: usize, k: usize, k_blocks: usize) -> Vec<BlockQ8K> {
+    let mut q8 = vec![BlockQ8K::zeros(); m * k_blocks];
+    q8.par_chunks_mut(k_blocks)
+        .enumerate()
+        .for_each(|(row_idx, q8_row)| {
+            let lhs_row = &lhs[row_idx * k..(row_idx + 1) * k];
+            BlockQ8K::from_float(lhs_row, q8_row);
+        });
+    q8
+}
+
+fn quantize_lhs_f16(lhs: &[f16], m: usize, k: usize, k_blocks: usize) -> Vec<BlockQ8K> {
+    let mut q8 = vec![BlockQ8K::zeros(); m * k_blocks];
+    q8.par_chunks_mut(k_blocks)
+        .enumerate()
+        .for_each(|(row_idx, q8_row)| {
+            let lhs_row = &lhs[row_idx * k..(row_idx + 1) * k];
+            let lhs_f32 = lhs_row.iter().map(|v| v.to_f32()).collect::<Vec<_>>();
+            BlockQ8K::from_float(&lhs_f32, q8_row);
+        });
+    q8
+}
+
+unsafe fn dot_q4k_q8k_x8(blocks: &[BlockQ4Kx8], q8: &[BlockQ8K], dst: &mut [f32]) {
+    debug_assert_eq!(blocks.len(), q8.len());
+    debug_assert_eq!(dst.len(), X8);
+
+    let m4b = _mm256_set1_epi8(0x0f);
+    let scale_mask = _mm_set_epi8(7, 7, 3, 3, 6, 6, 2, 2, 5, 5, 1, 1, 4, 4, 0, 0);
+    let final_permute_mask = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
+
+    let mut acc_row = _mm256_setzero_ps();
+    let mut acc_min_rows = _mm256_setzero_ps();
+
+    for (b, a) in blocks.iter().zip(q8.iter()) {
+        let row_scale_f32 = _mm256_set1_ps(a.d);
+        let col_scale_f32 = load_f16x8_rearranged(&b.d);
+        let col_dmin_f32 = load_f16x8(&b.dmin);
+
+        let mut iacc_b = _mm256_setzero_si256();
+        let mut iacc_min_b = _mm256_setzero_si256();
+
+        let q8sums = _mm256_loadu_si256(a.bsums.as_ptr() as *const __m256i);
+        let mut q8s = _mm256_castsi128_si256(_mm_hadd_epi16(
+            _mm256_castsi256_si128(q8sums),
+            _mm256_extracti128_si256::<1>(q8sums),
+        ));
+        q8s = _mm256_permute2f128_si256::<0>(q8s, q8s);
+
+        for sb in 0..QK_K / 64 {
+            let qs = b.qs.as_ptr().add(sb * 256);
+            let rhs_raw_vec_0123_0 = _mm256_loadu_si256(qs as *const __m256i);
+            let rhs_raw_vec_4567_0 = _mm256_loadu_si256(qs.add(32) as *const __m256i);
+            let rhs_raw_vec_0123_1 = _mm256_loadu_si256(qs.add(64) as *const __m256i);
+            let rhs_raw_vec_4567_1 = _mm256_loadu_si256(qs.add(96) as *const __m256i);
+            let rhs_raw_vec_0123_2 = _mm256_loadu_si256(qs.add(128) as *const __m256i);
+            let rhs_raw_vec_4567_2 = _mm256_loadu_si256(qs.add(160) as *const __m256i);
+            let rhs_raw_vec_0123_3 = _mm256_loadu_si256(qs.add(192) as *const __m256i);
+            let rhs_raw_vec_4567_3 = _mm256_loadu_si256(qs.add(224) as *const __m256i);
+
+            let rhs_vec_0123_00 = _mm256_and_si256(rhs_raw_vec_0123_0, m4b);
+            let rhs_vec_4567_00 = _mm256_and_si256(rhs_raw_vec_4567_0, m4b);
+            let rhs_vec_0123_01 = _mm256_and_si256(rhs_raw_vec_0123_1, m4b);
+            let rhs_vec_4567_01 = _mm256_and_si256(rhs_raw_vec_4567_1, m4b);
+            let rhs_vec_0123_02 = _mm256_and_si256(rhs_raw_vec_0123_2, m4b);
+            let rhs_vec_4567_02 = _mm256_and_si256(rhs_raw_vec_4567_2, m4b);
+            let rhs_vec_0123_03 = _mm256_and_si256(rhs_raw_vec_0123_3, m4b);
+            let rhs_vec_4567_03 = _mm256_and_si256(rhs_raw_vec_4567_3, m4b);
+
+            let rhs_vec_0123_10 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_0123_0), m4b);
+            let rhs_vec_4567_10 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_4567_0), m4b);
+            let rhs_vec_0123_11 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_0123_1), m4b);
+            let rhs_vec_4567_11 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_4567_1), m4b);
+            let rhs_vec_0123_12 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_0123_2), m4b);
+            let rhs_vec_4567_12 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_4567_2), m4b);
+            let rhs_vec_0123_13 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_0123_3), m4b);
+            let rhs_vec_4567_13 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_4567_3), m4b);
+
+            let utmp_0 = unpack_scales(&b.scales[24 * sb..24 * sb + 12]);
+            let utmp_1 = unpack_scales(&b.scales[12 + sb * 24..24 + sb * 24]);
+
+            let mins_and_scales_0 = _mm_set_epi32(
+                utmp_0[3] as i32,
+                utmp_0[2] as i32,
+                utmp_0[1] as i32,
+                utmp_0[0] as i32,
+            );
+            let scales_rearrange_0 = _mm_shuffle_epi8(mins_and_scales_0, scale_mask);
+            let scales_0 = _mm256_cvtepu8_epi16(scales_rearrange_0);
+
+            let mins_and_scales_1 = _mm_set_epi32(
+                utmp_1[3] as i32,
+                utmp_1[2] as i32,
+                utmp_1[1] as i32,
+                utmp_1[0] as i32,
+            );
+            let scales_rearrange_1 = _mm_shuffle_epi8(mins_and_scales_1, scale_mask);
+            let scales_1 = _mm256_cvtepu8_epi16(scales_rearrange_1);
+
+            let mins_01 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(
+                _mm_shuffle_epi32::<78>(mins_and_scales_0),
+                _mm_shuffle_epi32::<78>(mins_and_scales_1),
+            ));
+
+            let q8_ptr = a.qs.as_ptr().add(sb * 64);
+            let mut lhs_vec_00 = _mm256_castsi128_si256(_mm_loadu_si128(q8_ptr as *const __m128i));
+            let mut lhs_vec_01 =
+                _mm256_castsi128_si256(_mm_loadu_si128(q8_ptr.add(16) as *const __m128i));
+            let mut lhs_vec_10 =
+                _mm256_castsi128_si256(_mm_loadu_si128(q8_ptr.add(32) as *const __m128i));
+            let mut lhs_vec_11 =
+                _mm256_castsi128_si256(_mm_loadu_si128(q8_ptr.add(48) as *const __m128i));
+
+            lhs_vec_00 = _mm256_permute2f128_si256::<0>(lhs_vec_00, lhs_vec_00);
+            lhs_vec_01 = _mm256_permute2f128_si256::<0>(lhs_vec_01, lhs_vec_01);
+            lhs_vec_10 = _mm256_permute2f128_si256::<0>(lhs_vec_10, lhs_vec_10);
+            lhs_vec_11 = _mm256_permute2f128_si256::<0>(lhs_vec_11, lhs_vec_11);
+
+            let mut iacc_0 = _mm256_setzero_si256();
+            let mut iacc_1 = _mm256_setzero_si256();
+
+            iacc_0 = maddubs_acc(
+                iacc_0,
+                blend_0_4(rhs_vec_0123_00, rhs_vec_4567_00),
+                _mm256_shuffle_epi32::<0>(lhs_vec_00),
+            );
+            iacc_0 = maddubs_acc(
+                iacc_0,
+                blend_4_0(rhs_vec_0123_00, rhs_vec_4567_00),
+                _mm256_shuffle_epi32::<85>(lhs_vec_00),
+            );
+            iacc_0 = maddubs_acc(
+                iacc_0,
+                blend_0_4(rhs_vec_0123_01, rhs_vec_4567_01),
+                _mm256_shuffle_epi32::<170>(lhs_vec_00),
+            );
+            iacc_0 = maddubs_acc(
+                iacc_0,
+                blend_4_0(rhs_vec_0123_01, rhs_vec_4567_01),
+                _mm256_shuffle_epi32::<255>(lhs_vec_00),
+            );
+            iacc_0 = maddubs_acc(
+                iacc_0,
+                blend_0_4(rhs_vec_0123_02, rhs_vec_4567_02),
+                _mm256_shuffle_epi32::<0>(lhs_vec_01),
+            );
+            iacc_0 = maddubs_acc(
+                iacc_0,
+                blend_4_0(rhs_vec_0123_02, rhs_vec_4567_02),
+                _mm256_shuffle_epi32::<85>(lhs_vec_01),
+            );
+            iacc_0 = maddubs_acc(
+                iacc_0,
+                blend_0_4(rhs_vec_0123_03, rhs_vec_4567_03),
+                _mm256_shuffle_epi32::<170>(lhs_vec_01),
+            );
+            iacc_0 = maddubs_acc(
+                iacc_0,
+                blend_4_0(rhs_vec_0123_03, rhs_vec_4567_03),
+                _mm256_shuffle_epi32::<255>(lhs_vec_01),
+            );
+            iacc_0 = _mm256_madd_epi16(iacc_0, scales_0);
+
+            iacc_1 = maddubs_acc(
+                iacc_1,
+                blend_0_4(rhs_vec_0123_10, rhs_vec_4567_10),
+                _mm256_shuffle_epi32::<0>(lhs_vec_10),
+            );
+            iacc_1 = maddubs_acc(
+                iacc_1,
+                blend_4_0(rhs_vec_0123_10, rhs_vec_4567_10),
+                _mm256_shuffle_epi32::<85>(lhs_vec_10),
+            );
+            iacc_1 = maddubs_acc(
+                iacc_1,
+                blend_0_4(rhs_vec_0123_11, rhs_vec_4567_11),
+                _mm256_shuffle_epi32::<170>(lhs_vec_10),
+            );
+            iacc_1 = maddubs_acc(
+                iacc_1,
+                blend_4_0(rhs_vec_0123_11, rhs_vec_4567_11),
+                _mm256_shuffle_epi32::<255>(lhs_vec_10),
+            );
+            iacc_1 = maddubs_acc(
+                iacc_1,
+                blend_0_4(rhs_vec_0123_12, rhs_vec_4567_12),
+                _mm256_shuffle_epi32::<0>(lhs_vec_11),
+            );
+            iacc_1 = maddubs_acc(
+                iacc_1,
+                blend_4_0(rhs_vec_0123_12, rhs_vec_4567_12),
+                _mm256_shuffle_epi32::<85>(lhs_vec_11),
+            );
+            iacc_1 = maddubs_acc(
+                iacc_1,
+                blend_0_4(rhs_vec_0123_13, rhs_vec_4567_13),
+                _mm256_shuffle_epi32::<170>(lhs_vec_11),
+            );
+            iacc_1 = maddubs_acc(
+                iacc_1,
+                blend_4_0(rhs_vec_0123_13, rhs_vec_4567_13),
+                _mm256_shuffle_epi32::<255>(lhs_vec_11),
+            );
+            iacc_1 = _mm256_madd_epi16(iacc_1, scales_1);
+
+            let iacc_sb = _mm256_add_epi32(iacc_0, iacc_1);
+            let q8s_sb = _mm256_shuffle_epi32::<0>(q8s);
+            let iacc_min_sb = _mm256_madd_epi16(q8s_sb, mins_01);
+            q8s = _mm256_bsrli_epi128::<4>(q8s);
+
+            iacc_b = _mm256_add_epi32(iacc_b, iacc_sb);
+            iacc_min_b = _mm256_add_epi32(iacc_min_b, iacc_min_sb);
+        }
+
+        acc_row = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(iacc_b),
+            _mm256_mul_ps(col_scale_f32, row_scale_f32),
+            acc_row,
+        );
+        acc_min_rows = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(iacc_min_b),
+            _mm256_mul_ps(col_dmin_f32, row_scale_f32),
+            acc_min_rows,
+        );
+    }
+
+    acc_row = _mm256_permutevar8x32_ps(acc_row, final_permute_mask);
+    _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_sub_ps(acc_row, acc_min_rows));
+}
+
+#[inline(always)]
+unsafe fn maddubs_acc(acc: __m256i, x: __m256i, y: __m256i) -> __m256i {
+    _mm256_add_epi16(acc, _mm256_maddubs_epi16(x, y))
+}
+
+#[inline(always)]
+unsafe fn blend_0_4(a: __m256i, b: __m256i) -> __m256i {
+    _mm256_blend_epi32::<170>(a, _mm256_shuffle_epi32::<177>(b))
+}
+
+#[inline(always)]
+unsafe fn blend_4_0(a: __m256i, b: __m256i) -> __m256i {
+    _mm256_blend_epi32::<170>(_mm256_shuffle_epi32::<177>(a), b)
+}
+
+#[inline(always)]
+unsafe fn load_f16x8(values: &[f16; X8]) -> __m256 {
+    let values = [
+        values[0].to_f32(),
+        values[1].to_f32(),
+        values[2].to_f32(),
+        values[3].to_f32(),
+        values[4].to_f32(),
+        values[5].to_f32(),
+        values[6].to_f32(),
+        values[7].to_f32(),
+    ];
+    _mm256_loadu_ps(values.as_ptr())
+}
+
+#[inline(always)]
+unsafe fn load_f16x8_rearranged(values: &[f16; X8]) -> __m256 {
+    let values = [
+        values[0].to_f32(),
+        values[4].to_f32(),
+        values[1].to_f32(),
+        values[5].to_f32(),
+        values[2].to_f32(),
+        values[6].to_f32(),
+        values[3].to_f32(),
+        values[7].to_f32(),
+    ];
+    _mm256_loadu_ps(values.as_ptr())
+}
+
+#[inline(always)]
+fn unpack_scales(bytes: &[u8]) -> [u32; 4] {
+    debug_assert_eq!(bytes.len(), 12);
+    const KMASK1: u32 = 0x3f3f3f3f;
+    const KMASK2: u32 = 0x0f0f0f0f;
+    const KMASK3: u32 = 0x03030303;
+
+    let mut utmp = [
+        u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+        u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        0,
+    ];
+    utmp[3] = ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4);
+    let uaux = utmp[1] & KMASK1;
+    utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
+    utmp[2] = uaux;
+    utmp[0] &= KMASK1;
+    utmp
+}

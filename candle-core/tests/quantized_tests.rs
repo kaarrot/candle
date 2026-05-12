@@ -1324,6 +1324,44 @@ fn quantized_matmul_q4k() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q4k_repacked_x8_matches_existing_kernel() -> Result<()> {
+    use k_quants::BlockQ4K;
+
+    let cpu = &Device::Cpu;
+    let (m, k, n) = (3, 512, 16);
+    let (lhs, rhs, _mm) = get_random_tensors(m, k, n, cpu)?;
+
+    let lhs_flat = lhs.flatten_all()?.to_vec1::<f32>()?;
+    let rhs_flat = rhs.flatten_all()?.to_vec1::<f32>()?;
+    let mut rhs_q4k = vec![BlockQ4K::zeros(); n * k / BlockQ4K::BLCK_SIZE];
+    BlockQ4K::from_float(&rhs_flat, &mut rhs_q4k);
+
+    let mut expected = vec![0f32; m * n];
+    k_quants::matmul((m, k, n), &lhs_flat, &rhs_q4k, &mut expected)?;
+
+    let rhs = quantized::QTensor::quantize(&rhs, GgmlDType::Q4K)?;
+    let rhs = quantized::QMatMul::from_qtensor(rhs)?;
+    let actual = rhs.forward(&lhs)?.flatten_all()?.to_vec1::<f32>()?;
+
+    let max_abs_diff = expected
+        .iter()
+        .zip(actual.iter())
+        .map(|(expected, actual)| (expected - actual).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        max_abs_diff <= 1e-4,
+        "repacked Q4_K matmul differed from existing kernel by {max_abs_diff}"
+    );
+
+    Ok(())
+}
+
 #[test]
 fn quantized_matmul_q5k() -> Result<()> {
     use k_quants::BlockQ5K;
