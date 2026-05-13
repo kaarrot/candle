@@ -42,6 +42,15 @@ use half::{bf16, f16};
 
 pub use k_quants::GgmlType;
 
+pub fn dump_q4k_repack_profile() {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    q4k_repack::dump_profile();
+}
+
 fn as_t_slice<T>(data: Cow<'_, [u8]>) -> &[T] {
     let size = std::mem::size_of::<T>();
     assert_eq!(

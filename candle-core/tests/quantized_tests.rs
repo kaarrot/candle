@@ -1362,6 +1362,96 @@ fn quantized_matmul_q4k_repacked_x8_matches_existing_kernel() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q4k_repacked_x8_decode_row_matches_existing_kernel() -> Result<()> {
+    use k_quants::BlockQ4K;
+
+    let cpu = &Device::Cpu;
+    let (m, k, n) = (1, 512, 3072);
+    let (lhs, rhs, _mm) = get_random_tensors(m, k, n, cpu)?;
+
+    let lhs_flat = lhs.flatten_all()?.to_vec1::<f32>()?;
+    let rhs_flat = rhs.flatten_all()?.to_vec1::<f32>()?;
+    let mut rhs_q4k = vec![BlockQ4K::zeros(); n * k / BlockQ4K::BLCK_SIZE];
+    BlockQ4K::from_float(&rhs_flat, &mut rhs_q4k);
+
+    let mut expected = vec![0f32; m * n];
+    k_quants::matmul((m, k, n), &lhs_flat, &rhs_q4k, &mut expected)?;
+
+    let rhs = quantized::QTensor::quantize(&rhs, GgmlDType::Q4K)?;
+    let rhs = quantized::QMatMul::from_qtensor(rhs)?;
+    let actual = rhs.forward(&lhs)?.flatten_all()?.to_vec1::<f32>()?;
+
+    let max_abs_diff = expected
+        .iter()
+        .zip(actual.iter())
+        .map(|(expected, actual)| (expected - actual).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        max_abs_diff <= 1e-4,
+        "decode-row repacked Q4_K matmul differed from existing kernel by {max_abs_diff}"
+    );
+
+    Ok(())
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q4k_repacked_x8_repeated_decode_calls_match_existing_kernel() -> Result<()> {
+    use k_quants::BlockQ4K;
+
+    let cpu = &Device::Cpu;
+    let (m, k, n) = (1, 512, 16);
+    let mut rng = StdRng::seed_from_u64(2718281828459045);
+    let rhs_values = (0..n * k)
+        .map(|_| rng.random::<f32>() - 0.5)
+        .collect::<Vec<_>>();
+    let rhs = Tensor::from_vec(rhs_values.clone(), (n, k), cpu)?;
+
+    let mut rhs_q4k = vec![BlockQ4K::zeros(); n * k / BlockQ4K::BLCK_SIZE];
+    BlockQ4K::from_float(&rhs_values, &mut rhs_q4k);
+
+    let rhs = quantized::QTensor::quantize(&rhs, GgmlDType::Q4K)?;
+    let rhs = quantized::QMatMul::from_qtensor(rhs)?;
+
+    for call_idx in 0..4 {
+        let mut lhs_values = (0..k)
+            .map(|_| rng.random::<f32>() - 0.5)
+            .collect::<Vec<_>>();
+        if call_idx == 1 {
+            lhs_values[..k_quants::QK_K].fill(0.0);
+        } else if call_idx == 2 {
+            lhs_values[k_quants::QK_K..].fill(0.0);
+        }
+        let lhs = Tensor::from_vec(lhs_values.clone(), (m, k), cpu)?;
+
+        let mut expected = vec![0f32; m * n];
+        k_quants::matmul((m, k, n), &lhs_values, &rhs_q4k, &mut expected)?;
+        let actual = rhs.forward(&lhs)?.flatten_all()?.to_vec1::<f32>()?;
+
+        let max_abs_diff = expected
+            .iter()
+            .zip(actual.iter())
+            .map(|(expected, actual)| (expected - actual).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_abs_diff <= 1e-4,
+            "repeated decode call {call_idx} differed from existing kernel by {max_abs_diff}"
+        );
+    }
+
+    Ok(())
+}
+
 #[test]
 fn quantized_matmul_q5k() -> Result<()> {
     use k_quants::BlockQ5K;
@@ -1412,6 +1502,12 @@ fn quantized_matmul_q6k() -> Result<()> {
 
     ggml_matmul_error_test::<BlockQ6K>()?;
     Ok(())
+}
+
+#[test]
+fn quantized_matmul_q6k_decode_shape() -> Result<()> {
+    let cpu = &Device::Cpu;
+    test_matmul(cpu, (1, 1, 1024, 3072), GgmlDType::Q6K)
 }
 
 #[test]

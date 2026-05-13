@@ -3,6 +3,9 @@ use super::{as_t_slice, GgmlDType, QTensor};
 use crate::{backend::BackendStorage, CpuStorage, DType, Result, Shape, Storage, Tensor};
 use half::f16;
 use rayon::prelude::*;
+use std::cell::RefCell;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
@@ -12,6 +15,68 @@ use core::arch::x86_64::*;
 const X8: usize = 8;
 const K_SCALE_SIZE_X8: usize = 96;
 const Q4K_QS_X8: usize = QK_K * 4;
+// Keep decode and multi-row cutoffs aligned with the generic 4096-column matvec cutoff.
+// A 256-group decode cutoff regressed generated-token decode on this AVX2 host.
+const MIN_PAR_X8_DECODE_GROUPS: usize = 512;
+const MIN_PAR_X8_GROUPS: usize = 512;
+const PAR_X8_DECODE_CHUNK_GROUPS: usize = 512;
+
+thread_local! {
+    static Q8_SCRATCH: RefCell<Vec<BlockQ8K>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Default)]
+struct ProfileStat {
+    calls: usize,
+    total: Duration,
+}
+
+static PROFILE_ENABLED: OnceLock<bool> = OnceLock::new();
+static PROFILE_STATS: OnceLock<Mutex<std::collections::HashMap<String, ProfileStat>>> =
+    OnceLock::new();
+
+fn profile_enabled() -> bool {
+    *PROFILE_ENABLED.get_or_init(|| std::env::var_os("CANDLE_DECODE_PROFILE").is_some())
+}
+
+fn profile_add(key: String, elapsed: Duration) {
+    if !profile_enabled() {
+        return;
+    }
+    let mut stats = PROFILE_STATS
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .expect("q4k repack profile mutex poisoned");
+    let stat = stats.entry(key).or_default();
+    stat.calls += 1;
+    stat.total += elapsed;
+}
+
+pub(super) fn dump_profile() {
+    if !profile_enabled() {
+        return;
+    }
+    let Some(stats) = PROFILE_STATS.get() else {
+        eprintln!("\nq4k repack profile: no samples");
+        return;
+    };
+    let stats = stats.lock().expect("q4k repack profile mutex poisoned");
+    let mut rows = stats
+        .iter()
+        .map(|(name, stat)| (name.as_str(), stat.calls, stat.total))
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|(_, _, total)| std::cmp::Reverse(total.as_nanos()));
+    eprintln!("\nq4k repack profile:");
+    eprintln!(
+        "{:>10} {:>7} {:>10} operation",
+        "total_ms", "calls", "avg_ms"
+    );
+    for (name, calls, total) in rows {
+        let total_ms = total.as_secs_f64() * 1_000.0;
+        let avg_ms = total_ms / calls as f64;
+        eprintln!("{total_ms:10.3} {calls:7} {avg_ms:10.3} {name}");
+    }
+}
 
 #[derive(Clone, Debug)]
 #[repr(C)]
@@ -117,9 +182,33 @@ impl RepackedQ4Kx8 {
                 let slice = storage.as_slice::<f32>()?;
                 let slice =
                     &slice[layout.start_offset()..layout.start_offset() + src_shape.elem_count()];
-                let q8 = quantize_lhs_f32(slice, m, self.k, self.k_blocks);
                 let mut dst = vec![0f32; dst_shape.elem_count()];
-                self.matmul_q8(&q8, m, &mut dst);
+                let profile = profile_enabled() && m == 1;
+                let total_start = profile.then(Instant::now);
+                with_q8_scratch(m * self.k_blocks, |q8| {
+                    let quantize_start = profile.then(Instant::now);
+                    quantize_lhs_f32_into(slice, m, self.k, self.k_blocks, q8);
+                    if let Some(start) = quantize_start {
+                        profile_add(
+                            format!("q8_quantize_f32 m={m} k={} n={}", self.k, self.n),
+                            start.elapsed(),
+                        );
+                    }
+                    let matmul_start = profile.then(Instant::now);
+                    self.matmul_q8(q8, m, &mut dst);
+                    if let Some(start) = matmul_start {
+                        profile_add(
+                            format!("q4k_x8_matmul_f32 m={m} k={} n={}", self.k, self.n),
+                            start.elapsed(),
+                        );
+                    }
+                });
+                if let Some(start) = total_start {
+                    profile_add(
+                        format!("q4k_x8_total_f32 m={m} k={} n={}", self.k, self.n),
+                        start.elapsed(),
+                    );
+                }
                 Ok(crate::tensor::from_storage(
                     Storage::Cpu(CpuStorage::F32(dst)),
                     dst_shape,
@@ -131,9 +220,33 @@ impl RepackedQ4Kx8 {
                 let slice = storage.as_slice::<f16>()?;
                 let slice =
                     &slice[layout.start_offset()..layout.start_offset() + src_shape.elem_count()];
-                let q8 = quantize_lhs_f16(slice, m, self.k, self.k_blocks);
                 let mut dst = vec![0f32; dst_shape.elem_count()];
-                self.matmul_q8(&q8, m, &mut dst);
+                let profile = profile_enabled() && m == 1;
+                let total_start = profile.then(Instant::now);
+                with_q8_scratch(m * self.k_blocks, |q8| {
+                    let quantize_start = profile.then(Instant::now);
+                    quantize_lhs_f16_into(slice, m, self.k, self.k_blocks, q8);
+                    if let Some(start) = quantize_start {
+                        profile_add(
+                            format!("q8_quantize_f16 m={m} k={} n={}", self.k, self.n),
+                            start.elapsed(),
+                        );
+                    }
+                    let matmul_start = profile.then(Instant::now);
+                    self.matmul_q8(q8, m, &mut dst);
+                    if let Some(start) = matmul_start {
+                        profile_add(
+                            format!("q4k_x8_matmul_f16 m={m} k={} n={}", self.k, self.n),
+                            start.elapsed(),
+                        );
+                    }
+                });
+                if let Some(start) = total_start {
+                    profile_add(
+                        format!("q4k_x8_total_f16 m={m} k={} n={}", self.k, self.n),
+                        start.elapsed(),
+                    );
+                }
                 let dst = dst.into_iter().map(f16::from_f32).collect::<Vec<_>>();
                 Ok(crate::tensor::from_storage(
                     Storage::Cpu(CpuStorage::F16(dst)),
@@ -151,6 +264,42 @@ impl RepackedQ4Kx8 {
         debug_assert_eq!(dst.len(), m * self.n);
 
         let groups_per_row = self.n / X8;
+        if m == 1 {
+            let q8_row = &q8[..self.k_blocks];
+            if groups_per_row <= MIN_PAR_X8_DECODE_GROUPS {
+                for (group_idx, dst) in dst.chunks_mut(X8).enumerate() {
+                    let blocks =
+                        &self.blocks[group_idx * self.k_blocks..(group_idx + 1) * self.k_blocks];
+                    unsafe { dot_q4k_q8k_x8(blocks, q8_row, dst) };
+                }
+            } else {
+                dst.par_chunks_mut(X8 * PAR_X8_DECODE_CHUNK_GROUPS)
+                    .enumerate()
+                    .for_each(|(chunk_idx, dst_chunk)| {
+                        let group_base = chunk_idx * PAR_X8_DECODE_CHUNK_GROUPS;
+                        for (group_offset, dst) in dst_chunk.chunks_mut(X8).enumerate() {
+                            let group_idx = group_base + group_offset;
+                            let blocks = &self.blocks
+                                [group_idx * self.k_blocks..(group_idx + 1) * self.k_blocks];
+                            unsafe { dot_q4k_q8k_x8(blocks, q8_row, dst) };
+                        }
+                    });
+            }
+            return;
+        }
+
+        if m * groups_per_row < MIN_PAR_X8_GROUPS {
+            for (chunk_idx, dst) in dst.chunks_mut(X8).enumerate() {
+                let row_idx = chunk_idx / groups_per_row;
+                let group_idx = chunk_idx % groups_per_row;
+                let q8_row = &q8[row_idx * self.k_blocks..(row_idx + 1) * self.k_blocks];
+                let blocks =
+                    &self.blocks[group_idx * self.k_blocks..(group_idx + 1) * self.k_blocks];
+                unsafe { dot_q4k_q8k_x8(blocks, q8_row, dst) };
+            }
+            return;
+        }
+
         dst.par_chunks_mut(X8)
             .enumerate()
             .with_min_len(16)
@@ -231,27 +380,154 @@ fn pack_scales_8(dst: &mut [u8], s: &[u8; X8], m: &[u8; X8]) {
     dst[11] = (s[7] & 15) + ((m[7] & 15) << 4);
 }
 
-fn quantize_lhs_f32(lhs: &[f32], m: usize, k: usize, k_blocks: usize) -> Vec<BlockQ8K> {
-    let mut q8 = vec![BlockQ8K::zeros(); m * k_blocks];
+fn with_q8_scratch<T>(len: usize, f: impl FnOnce(&mut [BlockQ8K]) -> T) -> T {
+    Q8_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        scratch.resize(len, BlockQ8K::zeros());
+        f(&mut scratch[..])
+    })
+}
+
+fn quantize_lhs_f32_into(lhs: &[f32], m: usize, k: usize, k_blocks: usize, q8: &mut [BlockQ8K]) {
+    debug_assert_eq!(lhs.len(), m * k);
+    debug_assert_eq!(q8.len(), m * k_blocks);
+    if m == 1 {
+        unsafe { quantize_row_q8k_f32_avx2(lhs, q8) };
+        return;
+    }
+
+    if m < 4 {
+        for (row_idx, q8_row) in q8.chunks_mut(k_blocks).enumerate() {
+            let lhs_row = &lhs[row_idx * k..(row_idx + 1) * k];
+            BlockQ8K::from_float(lhs_row, q8_row);
+        }
+        return;
+    }
+
     q8.par_chunks_mut(k_blocks)
         .enumerate()
         .for_each(|(row_idx, q8_row)| {
             let lhs_row = &lhs[row_idx * k..(row_idx + 1) * k];
             BlockQ8K::from_float(lhs_row, q8_row);
         });
-    q8
 }
 
-fn quantize_lhs_f16(lhs: &[f16], m: usize, k: usize, k_blocks: usize) -> Vec<BlockQ8K> {
-    let mut q8 = vec![BlockQ8K::zeros(); m * k_blocks];
+fn quantize_lhs_f16_into(lhs: &[f16], m: usize, k: usize, k_blocks: usize, q8: &mut [BlockQ8K]) {
+    debug_assert_eq!(lhs.len(), m * k);
+    debug_assert_eq!(q8.len(), m * k_blocks);
+    if m < 4 {
+        for (row_idx, q8_row) in q8.chunks_mut(k_blocks).enumerate() {
+            let lhs_row = &lhs[row_idx * k..(row_idx + 1) * k];
+            quantize_lhs_f16_row_into(lhs_row, q8_row);
+        }
+        return;
+    }
+
     q8.par_chunks_mut(k_blocks)
         .enumerate()
         .for_each(|(row_idx, q8_row)| {
             let lhs_row = &lhs[row_idx * k..(row_idx + 1) * k];
-            let lhs_f32 = lhs_row.iter().map(|v| v.to_f32()).collect::<Vec<_>>();
-            BlockQ8K::from_float(&lhs_f32, q8_row);
+            quantize_lhs_f16_row_into(lhs_row, q8_row);
         });
-    q8
+}
+
+fn quantize_lhs_f16_row_into(lhs: &[f16], q8: &mut [BlockQ8K]) {
+    debug_assert_eq!(lhs.len(), q8.len() * QK_K);
+    let mut block_f32 = [0f32; QK_K];
+    for (lhs_block, q8_block) in lhs.chunks_exact(QK_K).zip(q8.iter_mut()) {
+        for (dst, src) in block_f32.iter_mut().zip(lhs_block.iter()) {
+            *dst = src.to_f32();
+        }
+        BlockQ8K::from_float(&block_f32, std::slice::from_mut(q8_block));
+    }
+}
+
+unsafe fn quantize_row_q8k_f32_avx2(lhs: &[f32], q8: &mut [BlockQ8K]) {
+    debug_assert_eq!(lhs.len(), q8.len() * QK_K);
+    for (lhs_block, q8_block) in lhs.chunks_exact(QK_K).zip(q8.iter_mut()) {
+        quantize_block_q8k_f32_avx2(lhs_block, q8_block);
+    }
+}
+
+unsafe fn quantize_block_q8k_f32_avx2(xs: &[f32], y: &mut BlockQ8K) {
+    debug_assert_eq!(xs.len(), QK_K);
+
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let mut max_abs_v = _mm256_setzero_ps();
+    for i in (0..QK_K).step_by(8) {
+        let v = _mm256_loadu_ps(xs.as_ptr().add(i));
+        let abs = _mm256_andnot_ps(sign_mask, v);
+        max_abs_v = _mm256_max_ps(max_abs_v, abs);
+    }
+
+    let mut max_abs_lanes = [0f32; 8];
+    _mm256_storeu_ps(max_abs_lanes.as_mut_ptr(), max_abs_v);
+    let amax = max_abs_lanes.into_iter().fold(0f32, f32::max);
+    if amax == 0f32 {
+        y.d = 0f32;
+        y.qs.fill(0);
+        y.bsums.fill(0);
+        return;
+    }
+
+    let mut max = 0f32;
+    for &x in xs {
+        if x.abs() == amax {
+            max = x;
+            break;
+        }
+    }
+
+    let iscale = -128f32 / max;
+    let scale = _mm256_set1_ps(iscale);
+    for j in 0..QK_K / 16 {
+        let offset = j * 16;
+        let v0 = _mm256_loadu_ps(xs.as_ptr().add(offset));
+        let v1 = _mm256_loadu_ps(xs.as_ptr().add(offset + 8));
+        let q0 = quantize_f32x8_to_i32(v0, scale);
+        let q1 = quantize_f32x8_to_i32(v1, scale);
+        let packed = pack_i32x8_pair_to_i8x16(q0, q1);
+        _mm_storeu_si128(y.qs.as_mut_ptr().add(offset) as *mut __m128i, packed);
+        y.bsums[j] = hsum_i8x16(packed);
+    }
+    y.d = 1.0 / iscale;
+}
+
+#[inline(always)]
+unsafe fn quantize_f32x8_to_i32(v: __m256, scale: __m256) -> __m256i {
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let half = _mm256_set1_ps(0.5);
+    let min_q = _mm256_set1_ps(-128.0);
+    let max_q = _mm256_set1_ps(127.0);
+    let scaled = _mm256_mul_ps(v, scale);
+    let rounded_abs = _mm256_floor_ps(_mm256_add_ps(_mm256_andnot_ps(sign_mask, scaled), half));
+    let rounded = _mm256_or_ps(_mm256_and_ps(sign_mask, scaled), rounded_abs);
+    let rounded = _mm256_min_ps(_mm256_max_ps(rounded, min_q), max_q);
+    _mm256_cvttps_epi32(rounded)
+}
+
+#[inline(always)]
+unsafe fn pack_i32x8_pair_to_i8x16(a: __m256i, b: __m256i) -> __m128i {
+    let a_lo = _mm256_castsi256_si128(a);
+    let a_hi = _mm256_extracti128_si256::<1>(a);
+    let b_lo = _mm256_castsi256_si128(b);
+    let b_hi = _mm256_extracti128_si256::<1>(b);
+    let a_i16 = _mm_packs_epi32(a_lo, a_hi);
+    let b_i16 = _mm_packs_epi32(b_lo, b_hi);
+    _mm_packs_epi16(a_i16, b_i16)
+}
+
+#[inline(always)]
+unsafe fn hsum_i8x16(values: __m128i) -> i16 {
+    let values = _mm256_cvtepi8_epi16(values);
+    let pair_sums = _mm256_madd_epi16(values, _mm256_set1_epi16(1));
+    let sum_128 = _mm_add_epi32(
+        _mm256_castsi256_si128(pair_sums),
+        _mm256_extracti128_si256::<1>(pair_sums),
+    );
+    let sum_128 = _mm_hadd_epi32(sum_128, sum_128);
+    let sum_128 = _mm_hadd_epi32(sum_128, sum_128);
+    _mm_cvtsi128_si32(sum_128) as i16
 }
 
 unsafe fn dot_q4k_q8k_x8(blocks: &[BlockQ4Kx8], q8: &[BlockQ8K], dst: &mut [f32]) {
@@ -525,4 +801,73 @@ fn unpack_scales(bytes: &[u8]) -> [u32; 4] {
     utmp[2] = uaux;
     utmp[0] &= KMASK1;
     utmp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_bsums_match_qs(blocks: &[BlockQ8K]) {
+        for block in blocks {
+            for (idx, q) in block.qs.chunks_exact(16).enumerate() {
+                let sum = q.iter().map(|&v| v as i16).sum::<i16>();
+                assert_eq!(block.bsums[idx], sum);
+            }
+        }
+    }
+
+    fn assert_quantized_q8k_matches_scalar(row: &[f32]) {
+        let k_blocks = row.len() / QK_K;
+        let mut expected = vec![BlockQ8K::zeros(); k_blocks];
+        BlockQ8K::from_float(row, &mut expected);
+
+        let mut actual = vec![BlockQ8K::zeros(); k_blocks];
+        for block in actual.iter_mut() {
+            block.d = 1.25;
+            block.qs.fill(17);
+            block.bsums.fill(1234);
+        }
+
+        quantize_lhs_f32_into(row, 1, row.len(), k_blocks, &mut actual);
+        assert_eq!(actual, expected);
+        assert_bsums_match_qs(&actual);
+    }
+
+    fn next_random(seed: &mut u64) -> f32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let value = (*seed >> 32) as u32;
+        (value as f32 / u32::MAX as f32 - 0.5) * 19.0
+    }
+
+    #[test]
+    fn quantized_q8k_avx2_row_quantizer_matches_scalar_random_rows() {
+        let mut seed = 0x5eed_1234_abcd_9876;
+        let mut row = vec![0f32; QK_K * 4];
+        for value in row.iter_mut() {
+            *value = next_random(&mut seed);
+        }
+        assert_quantized_q8k_matches_scalar(&row);
+    }
+
+    #[test]
+    fn quantized_q8k_avx2_row_quantizer_clears_zero_rows() {
+        let row = vec![0f32; QK_K * 2];
+        assert_quantized_q8k_matches_scalar(&row);
+    }
+
+    #[test]
+    fn quantized_q8k_avx2_row_quantizer_handles_positive_maximum() {
+        let mut row = vec![0.125f32; QK_K];
+        row[17] = -7.25;
+        row[219] = 9.5;
+        assert_quantized_q8k_matches_scalar(&row);
+    }
+
+    #[test]
+    fn quantized_q8k_avx2_row_quantizer_handles_negative_maximum() {
+        let mut row = vec![-0.125f32; QK_K];
+        row[17] = 7.25;
+        row[219] = -9.5;
+        assert_quantized_q8k_matches_scalar(&row);
+    }
 }
