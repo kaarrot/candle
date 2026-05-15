@@ -136,8 +136,10 @@ pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32
 
     unsafe {
         let m4 = _mm256_set1_epi8(0xF);
-        let m2 = _mm256_set1_epi8(3);
-        let m32s = _mm256_set1_epi8(32);
+        let m3 = _mm256_set1_epi8(3);
+        let m12 = _mm256_set1_epi8(12);
+        let m48 = _mm256_set1_epi8(48);
+        let m192 = _mm256_set1_epi8(-64);
         let mut acc = _mm256_setzero_ps();
         for (x, y) in xs.iter().zip(ys.iter()) {
             let d = y.d * x.d.to_f32();
@@ -146,6 +148,9 @@ pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32
             let mut q8 = y.qs.as_ptr();
 
             let scales = _mm_loadu_si128(x.scales.as_ptr() as *const __m128i);
+            let q8sums = _mm256_loadu_si256(y.bsums.as_ptr() as *const __m256i);
+            let scales_16 = _mm256_cvtepi8_epi16(scales);
+            let q8sclsub = _mm256_slli_epi32::<5>(_mm256_madd_epi16(q8sums, scales_16));
             let mut sumi = _mm256_setzero_si256();
 
             for j in 0..QK_K / 128 {
@@ -162,13 +167,10 @@ pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32
                 let q4bits_h = _mm256_loadu_si256(qh as *const __m256i);
                 qh = qh.add(32);
 
-                let q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bits_h, m2), 4);
-                let q4h_1 =
-                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(q4bits_h, 2), m2), 4);
-                let q4h_2 =
-                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(q4bits_h, 4), m2), 4);
-                let q4h_3 =
-                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(q4bits_h, 6), m2), 4);
+                let q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bits_h, m3), 4);
+                let q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bits_h, m12), 2);
+                let q4h_2 = _mm256_and_si256(q4bits_h, m48);
+                let q4h_3 = _mm256_srli_epi16(_mm256_and_si256(q4bits_h, m192), 2);
 
                 let q4_0 = _mm256_or_si256(_mm256_and_si256(q4bits1, m4), q4h_0);
                 let q4_1 = _mm256_or_si256(_mm256_and_si256(q4bits2, m4), q4h_1);
@@ -186,20 +188,10 @@ pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32
                 let q8_3 = _mm256_loadu_si256(q8 as *const __m256i);
                 q8 = q8.add(32);
 
-                let q8s_0 = _mm256_maddubs_epi16(m32s, q8_0);
-                let q8s_1 = _mm256_maddubs_epi16(m32s, q8_1);
-                let q8s_2 = _mm256_maddubs_epi16(m32s, q8_2);
-                let q8s_3 = _mm256_maddubs_epi16(m32s, q8_3);
-
                 let p16_0 = _mm256_maddubs_epi16(q4_0, q8_0);
                 let p16_1 = _mm256_maddubs_epi16(q4_1, q8_1);
                 let p16_2 = _mm256_maddubs_epi16(q4_2, q8_2);
                 let p16_3 = _mm256_maddubs_epi16(q4_3, q8_3);
-
-                let p16_0 = _mm256_sub_epi16(p16_0, q8s_0);
-                let p16_1 = _mm256_sub_epi16(p16_1, q8s_1);
-                let p16_2 = _mm256_sub_epi16(p16_2, q8s_2);
-                let p16_3 = _mm256_sub_epi16(p16_3, q8s_3);
 
                 let p16_0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_0), p16_0);
                 let p16_1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_1), p16_1);
@@ -209,6 +201,7 @@ pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32
                 sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_0, p16_1));
                 sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_2, p16_3));
             }
+            let sumi = _mm256_sub_epi32(sumi, q8sclsub);
             acc = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), acc);
         }
         hsum_float_8(acc)

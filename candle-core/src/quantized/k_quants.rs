@@ -2324,7 +2324,14 @@ fn matmul_row<T: GgmlType>(
 ) {
     debug_assert_eq!(lhs_row.len(), k_in_blocks);
     debug_assert_eq!(dst_row.len(), n);
-    if n < MIN_PAR_MATVEC_COLS {
+    // Q6_K ffn_down decode matvecs use n=3072,k=8192; each column has enough
+    // work that parallelizing below the generic 4096-column cutoff pays off.
+    let min_par_cols = if T::DTYPE == GgmlDType::Q6K && k >= 8192 {
+        1024
+    } else {
+        MIN_PAR_MATVEC_COLS
+    };
+    if n < min_par_cols {
         for (col_idx, dst) in dst_row.iter_mut().enumerate() {
             let rhs_col = &rhs_t[col_idx * k_in_blocks..(col_idx + 1) * k_in_blocks];
             *dst = T::vec_dot(k, rhs_col, lhs_row);
