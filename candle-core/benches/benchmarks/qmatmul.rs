@@ -49,14 +49,28 @@ fn run_bench(c: &mut Criterion, device: &Device, dtype: GgmlDType) {
 }
 
 fn run_llama_q4k_bench(c: &mut Criterion, device: &Device, n: usize, k: usize) {
+    run_llama_k_bench::<k_quants::BlockQ4K>(c, device, GgmlDType::Q4K, n, k)
+}
+
+fn run_llama_q6k_bench(c: &mut Criterion, device: &Device, n: usize, k: usize) {
+    run_llama_k_bench::<k_quants::BlockQ6K>(c, device, GgmlDType::Q6K, n, k)
+}
+
+fn run_llama_k_bench<T: GgmlType + Clone + Send + Sync + 'static>(
+    c: &mut Criterion,
+    device: &Device,
+    dtype: GgmlDType,
+    n: usize,
+    k: usize,
+) {
     let m = 1;
     let lhs = (0..(m * k))
         .map(|v| v as f32 / (m * k) as f32)
         .collect::<Vec<_>>();
     let lhs = Tensor::from_slice(&lhs, (m, k), device).unwrap();
 
-    let mut block = k_quants::BlockQ4K::zeros();
-    k_quants::BlockQ4K::from_float(
+    let mut block = T::zeros();
+    T::from_float(
         &(0..k_quants::QK_K)
             .map(|v| v as f32 / k_quants::QK_K as f32 - 0.5)
             .collect::<Vec<_>>(),
@@ -67,7 +81,8 @@ fn run_llama_q4k_bench(c: &mut Criterion, device: &Device, n: usize, k: usize) {
     let matmul = quantized::QMatMul::from_qtensor(qtensor).unwrap();
 
     let flops = m * n * k;
-    let mut group = c.benchmark_group(device.bench_name(format!("qmatmul_Q4K_llama_{n}x{k}")));
+    let mut group =
+        c.benchmark_group(device.bench_name(format!("qmatmul_{dtype:?}_llama_{n}x{k}")));
     group.sample_size(20);
     group.throughput(Throughput::Bytes(flops as u64));
     group.bench_function("decode_m1", move |b| {
@@ -105,6 +120,9 @@ fn criterion_benchmark(c: &mut Criterion) {
         if device.is_cpu() {
             for (n, k) in [(3072, 3072), (8192, 3072), (3072, 8192), (128256, 3072)] {
                 run_llama_q4k_bench(c, &device, n, k);
+            }
+            for (n, k) in [(1024, 3072), (3072, 8192), (128256, 3072)] {
+                run_llama_q6k_bench(c, &device, n, k);
             }
         }
     }
