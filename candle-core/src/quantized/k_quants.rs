@@ -2337,11 +2337,19 @@ fn matmul_row<T: GgmlType>(
             *dst = T::vec_dot(k, rhs_col, lhs_row);
         }
     } else {
+        // Very wide Q6_K decode matvecs, especially the Llama output projection
+        // (n ~= vocab size), do enough work per output slice that Rayon overhead
+        // is lower with coarse chunks. Smaller Q6_K rows keep the generic split.
+        let (min_len, max_len) = if T::DTYPE == GgmlDType::Q6K && n >= 32768 {
+            (16384, 65536)
+        } else {
+            (128, 512)
+        };
         dst_row
             .into_par_iter()
             .enumerate()
-            .with_min_len(128)
-            .with_max_len(512)
+            .with_min_len(min_len)
+            .with_max_len(max_len)
             .for_each(|(col_idx, dst)| {
                 let rhs_col = &rhs_t[col_idx * k_in_blocks..(col_idx + 1) * k_in_blocks];
                 *dst = T::vec_dot(k, rhs_col, lhs_row);
