@@ -939,9 +939,8 @@ fn q4k_mlp_repack_shape_policy_enabled(n: usize, k: usize) -> bool {
     target_feature = "fma"
 ))]
 fn q4k_mlp_repack_default_eligible_shape(n: usize, k: usize) -> bool {
-    // Default-enable only the Llama 3.2 3B gate/up decode shape that improved
-    // the fixed-token run. Other Q4_K shapes stay on the generic x8 path.
-    n == 8192 && k == 3072
+    // Default-enable the Llama 3.2 3B gate/up and ffn_down decode shapes.
+    matches!((n, k), (8192, 3072) | (3072, 8192))
 }
 
 #[cfg(all(
@@ -1054,11 +1053,12 @@ mod tests {
     }
 
     #[test]
-    fn q4k_mlp_repack_default_policy_only_enables_gate_up_shape() {
+    fn q4k_mlp_repack_default_policy_only_enables_llama_mlp_decode_shapes() {
         let _lock = Q4K_MLP_REPACK_TEST_ENV_LOCK.lock().unwrap();
         let _env = Q4KMlpEnvGuard::set(false, false);
         assert!(q4k_mlp_repack_shape_policy_enabled(8192, 3072));
-        for (n, k) in [(3072, 3072), (3072, 8192), (128256, 3072), (8192, 4096)] {
+        assert!(q4k_mlp_repack_shape_policy_enabled(3072, 8192));
+        for (n, k) in [(3072, 3072), (128256, 3072), (8192, 4096)] {
             assert!(
                 !q4k_mlp_repack_shape_policy_enabled(n, k),
                 "Q4_K MLP shape ({n}, {k}) should not be default-enabled"
