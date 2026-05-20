@@ -88,7 +88,7 @@ pub(super) fn dump_profile() {
 }
 
 #[derive(Clone, Debug)]
-#[repr(C)]
+#[repr(C, align(64))]
 struct BlockQ4Kx8 {
     d: [f16; X8],
     dmin: [f16; X8],
@@ -97,12 +97,11 @@ struct BlockQ4Kx8 {
 }
 
 const _: () = assert!(
-    std::mem::size_of::<BlockQ4Kx8>()
-        == std::mem::size_of::<f16>() * 16 + K_SCALE_SIZE_X8 + Q4K_QS_X8
+    std::mem::size_of::<BlockQ4Kx8>() % 64 == 0
 );
 
 #[derive(Clone, Debug)]
-#[repr(C)]
+#[repr(C, align(64))]
 struct BlockQ4KMlpX8 {
     d: [f16; X8],
     dmin: [f16; X8],
@@ -112,8 +111,7 @@ struct BlockQ4KMlpX8 {
 }
 
 const _: () = assert!(
-    std::mem::size_of::<BlockQ4KMlpX8>()
-        == std::mem::size_of::<f16>() * 16 + Q4K_MLP_SCALE_BYTES + Q4K_MLP_MIN_BYTES + Q4K_QS_X8
+    std::mem::size_of::<BlockQ4KMlpX8>() % 64 == 0
 );
 
 #[derive(Clone, Debug)]
