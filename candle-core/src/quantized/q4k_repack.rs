@@ -27,6 +27,8 @@ const MIN_PAR_X8_GROUPS: usize = 512;
 const PAR_X8_DECODE_CHUNK_GROUPS: usize = 512;
 const MIN_PAR_MLP_DECODE_GROUPS: usize = 256;
 const PAR_MLP_DECODE_CHUNK_GROUPS: usize = 256;
+const MIN_PAR_MLP_DOWN_DECODE_GROUPS: usize = 96;
+const PAR_MLP_DOWN_DECODE_CHUNK_GROUPS: usize = 96;
 
 thread_local! {
     static Q8_SCRATCH: RefCell<Vec<BlockQ8K>> = const { RefCell::new(Vec::new()) };
@@ -534,17 +536,28 @@ impl RepackedQ4KMlp {
         debug_assert_eq!(dst.len(), self.n);
 
         let groups_per_row = self.n / X16;
-        if groups_per_row <= MIN_PAR_MLP_DECODE_GROUPS {
+        let is_ffn_down_shape = self.n == 3072 && self.k == 8192;
+        let min_par_groups = if is_ffn_down_shape {
+            MIN_PAR_MLP_DOWN_DECODE_GROUPS
+        } else {
+            MIN_PAR_MLP_DECODE_GROUPS
+        };
+        let chunk_groups = if is_ffn_down_shape {
+            PAR_MLP_DOWN_DECODE_CHUNK_GROUPS
+        } else {
+            PAR_MLP_DECODE_CHUNK_GROUPS
+        };
+        if groups_per_row <= min_par_groups {
             for (group_idx, dst) in dst.chunks_mut(X16).enumerate() {
                 let block_base = group_idx * self.k_blocks * 2;
                 let blocks = &self.blocks[block_base..block_base + self.k_blocks * 2];
                 unsafe { dot_q4k_q8k_mlp_x16(blocks, q8, dst) };
             }
         } else {
-            dst.par_chunks_mut(X16 * PAR_MLP_DECODE_CHUNK_GROUPS)
+            dst.par_chunks_mut(X16 * chunk_groups)
                 .enumerate()
                 .for_each(|(chunk_idx, dst_chunk)| {
-                    let group_base = chunk_idx * PAR_MLP_DECODE_CHUNK_GROUPS;
+                    let group_base = chunk_idx * chunk_groups;
                     for (group_offset, dst) in dst_chunk.chunks_mut(X16).enumerate() {
                         let group_idx = group_base + group_offset;
                         let block_base = group_idx * self.k_blocks * 2;
