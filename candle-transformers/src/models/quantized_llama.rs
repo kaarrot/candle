@@ -99,6 +99,39 @@ impl QMatMul {
             || self.inner.forward_f32_slice_into(lhs, m, k, dst),
         )
     }
+
+    fn forward_q4k_mlp_pair_f32_slice_into(
+        &self,
+        other: &Self,
+        lhs: &[f32],
+        m: usize,
+        k: usize,
+        dst: &mut [f32],
+        other_dst: &mut [f32],
+    ) -> Result<bool> {
+        if self.dtype != GgmlDType::Q4K
+            || other.dtype != GgmlDType::Q4K
+            || self.weight_shape != other.weight_shape
+        {
+            return Ok(false);
+        }
+        decode_profile::record_qmatmul(
+            "ffn_gate_up_pair",
+            self.dtype,
+            &self.weight_shape,
+            &[m, k],
+            || {
+                self.inner.forward_q4k_mlp_pair_f32_slice_into(
+                    &other.inner,
+                    lhs,
+                    m,
+                    k,
+                    dst,
+                    other_dst,
+                )
+            },
+        )
+    }
 }
 
 mod decode_profile {
@@ -2199,18 +2232,28 @@ impl ModelWeights {
             scratch.mlp_gate.resize(intermediate_dim, 0.0);
             scratch.mlp_up.resize(intermediate_dim, 0.0);
             scratch.mlp_hidden.resize(intermediate_dim, 0.0);
-            mlp.feed_forward_w1.forward_f32_slice_into(
+            let used_gate_up_pair = mlp.feed_forward_w1.forward_q4k_mlp_pair_f32_slice_into(
+                &mlp.feed_forward_w3,
                 &scratch.norm,
                 1,
                 hidden_dim,
                 &mut scratch.mlp_gate,
-            )?;
-            mlp.feed_forward_w3.forward_f32_slice_into(
-                &scratch.norm,
-                1,
-                hidden_dim,
                 &mut scratch.mlp_up,
             )?;
+            if !used_gate_up_pair {
+                mlp.feed_forward_w1.forward_f32_slice_into(
+                    &scratch.norm,
+                    1,
+                    hidden_dim,
+                    &mut scratch.mlp_gate,
+                )?;
+                mlp.feed_forward_w3.forward_f32_slice_into(
+                    &scratch.norm,
+                    1,
+                    hidden_dim,
+                    &mut scratch.mlp_up,
+                )?;
+            }
             decode_profile::record("cpu_decode_mlp_silu_mul", || {
                 for idx in 0..intermediate_dim {
                     let gate = scratch.mlp_gate[idx];
@@ -2758,11 +2801,7 @@ mod tests {
             let used_no_copy =
                 decode_model.forward_decode_token_into(token, index_pos, &mut logits)?;
             assert!(used_no_copy);
-            let actual = Tensor::from_vec(
-                logits.clone(),
-                expected.dims2()?,
-                &device,
-            )?;
+            let actual = Tensor::from_vec(logits.clone(), expected.dims2()?, &device)?;
             assert_close(&actual, &expected, 2e-3)?;
         }
         Ok(())

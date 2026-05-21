@@ -890,6 +890,62 @@ impl QTensor {
         self_storage.matmul_t((m, k, n), lhs, dst)?;
         Ok(n)
     }
+
+    #[doc(hidden)]
+    pub fn forward_q4k_mlp_pair_f32_slice_into(
+        &self,
+        other: &Self,
+        lhs: &[f32],
+        m: usize,
+        k: usize,
+        dst: &mut [f32],
+        other_dst: &mut [f32],
+    ) -> Result<bool> {
+        if lhs.len() != m * k {
+            crate::bail!(
+                "input slice length {} incompatible with paired ({m}, {k})",
+                lhs.len()
+            )
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        ))]
+        {
+            let (n, weight_k) = self.shape.dims2()?;
+            let (other_n, other_k) = other.shape.dims2()?;
+            if m != 1 || k != weight_k || k != other_k || n != other_n || (n, k) != (8192, 3072) {
+                return Ok(false);
+            }
+            if dst.len() != n || other_dst.len() != other_n {
+                crate::bail!(
+                    "output slice lengths ({}, {}) incompatible with paired ({m}, {n})",
+                    dst.len(),
+                    other_dst.len()
+                )
+            }
+            let Some(repacked) = self.repacked_q4k_mlp.as_ref() else {
+                return Ok(false);
+            };
+            let Some(other_repacked) = other.repacked_q4k_mlp.as_ref() else {
+                return Ok(false);
+            };
+            repacked.forward_pair_f32_slice_into(other_repacked, lhs, m, dst, other_dst)?;
+            Ok(true)
+        }
+
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        )))]
+        {
+            let _ = (other, dst, other_dst);
+            Ok(false)
+        }
+    }
 }
 
 #[cfg(all(
@@ -1096,6 +1152,27 @@ mod tests {
     }
 
     #[test]
+    fn q4k_mlp_pair_forward_returns_false_for_unsupported_shape() -> Result<()> {
+        let _lock = Q4K_MLP_REPACK_TEST_ENV_LOCK.lock().unwrap();
+        let _env = Q4KMlpEnvGuard::set(true, false);
+        let gate = QMatMul::from_qtensor(q4k_qtensor(16, 512)?)?;
+        let up = QMatMul::from_qtensor(q4k_qtensor(16, 512)?)?;
+        let lhs = vec![0f32; 512];
+        let mut gate_dst = vec![0f32; 16];
+        let mut up_dst = vec![0f32; 16];
+        let used_pair = gate.forward_q4k_mlp_pair_f32_slice_into(
+            &up,
+            &lhs,
+            1,
+            512,
+            &mut gate_dst,
+            &mut up_dst,
+        )?;
+        assert!(!used_pair);
+        Ok(())
+    }
+
+    #[test]
     fn q6k_repack_default_policy_leaves_decode_shapes_generic() {
         let _lock = Q6K_REPACK_TEST_ENV_LOCK.lock().unwrap();
         let _env = EnvGuard::force_q6k_repack(false);
@@ -1247,6 +1324,24 @@ impl QMatMul {
             Self::Tensor(_) | Self::TensorF16(_) => {
                 crate::bail!("forward_f32_slice_into only supports quantized CPU weights")
             }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn forward_q4k_mlp_pair_f32_slice_into(
+        &self,
+        other: &Self,
+        lhs: &[f32],
+        m: usize,
+        k: usize,
+        dst: &mut [f32],
+        other_dst: &mut [f32],
+    ) -> Result<bool> {
+        match (self, other) {
+            (Self::QTensor(t), Self::QTensor(other)) => {
+                t.forward_q4k_mlp_pair_f32_slice_into(other, lhs, m, k, dst, other_dst)
+            }
+            _ => Ok(false),
         }
     }
 }
