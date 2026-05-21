@@ -27,6 +27,9 @@ const MIN_PAR_X8_GROUPS: usize = 512;
 const PAR_X8_DECODE_CHUNK_GROUPS: usize = 512;
 const MIN_PAR_MLP_DECODE_GROUPS: usize = 256;
 const PAR_MLP_DECODE_CHUNK_GROUPS: usize = 256;
+// A paired gate/up task does twice the per-output-group work, so smaller chunks
+// keep the per-task work close to the standalone MLP matvec path.
+const PAR_MLP_PAIR_DECODE_CHUNK_GROUPS: usize = 128;
 const MIN_PAR_MLP_DOWN_DECODE_GROUPS: usize = 96;
 const PAR_MLP_DOWN_DECODE_CHUNK_GROUPS: usize = 96;
 
@@ -528,35 +531,79 @@ impl RepackedQ4KMlp {
         Ok(())
     }
 
+    pub(super) fn forward_pair_f32_slice_into(
+        &self,
+        other: &Self,
+        lhs: &[f32],
+        m: usize,
+        dst: &mut [f32],
+        other_dst: &mut [f32],
+    ) -> Result<()> {
+        if !self.should_use_for_m(m) || !other.should_use_for_m(m) {
+            crate::bail!("repacked q4k mlp pair only supports decode m=1, got {m}")
+        }
+        if self.n != other.n || self.k != other.k {
+            crate::bail!(
+                "repacked q4k mlp pair shape mismatch ({}, {}) vs ({}, {})",
+                self.n,
+                self.k,
+                other.n,
+                other.k
+            )
+        }
+        if lhs.len() != self.k {
+            crate::bail!(
+                "input slice length {} incompatible with paired repacked q4k mlp (1, {})",
+                lhs.len(),
+                self.k
+            )
+        }
+        if dst.len() != self.n || other_dst.len() != other.n {
+            crate::bail!(
+                "output slice lengths ({}, {}) incompatible with paired repacked q4k mlp (1, {})",
+                dst.len(),
+                other_dst.len(),
+                self.n
+            )
+        }
+        let profile = profile_enabled();
+        let total_start = profile.then(Instant::now);
+        with_q8_scratch(self.k_blocks, |q8| {
+            let quantize_start = profile.then(Instant::now);
+            quantize_lhs_f32_into(lhs, 1, self.k, self.k_blocks, q8);
+            if let Some(start) = quantize_start {
+                profile_add(
+                    format!("q8_quantize_f32_mlp_pair m=1 k={} n={}", self.k, self.n),
+                    start.elapsed(),
+                );
+            }
+            let matmul_start = profile.then(Instant::now);
+            self.matmul_pair_q8(other, q8, dst, other_dst);
+            if let Some(start) = matmul_start {
+                profile_add(
+                    format!("q4k_mlp_x16_pair_matmul_f32 m=1 k={} n={}", self.k, self.n),
+                    start.elapsed(),
+                );
+            }
+        });
+        if let Some(start) = total_start {
+            profile_add(
+                format!("q4k_mlp_x16_pair_total_f32 m=1 k={} n={}", self.k, self.n),
+                start.elapsed(),
+            );
+        }
+        Ok(())
+    }
+
     fn matmul_q8(&self, q8: &[BlockQ8K], dst: &mut [f32]) {
         debug_assert_eq!(q8.len(), self.k_blocks);
         debug_assert_eq!(dst.len(), self.n);
 
         let groups_per_row = self.n / X16;
-        let is_ffn_down_shape = self.n == 3072 && self.k == 8192;
-        let use_pair_kernel =
-            (self.n == 8192 && self.k == 3072) || (self.n == 3072 && self.k == 8192);
-        let min_par_groups = if is_ffn_down_shape {
-            MIN_PAR_MLP_DOWN_DECODE_GROUPS
-        } else {
-            MIN_PAR_MLP_DECODE_GROUPS
-        };
-        let chunk_groups = if is_ffn_down_shape {
-            PAR_MLP_DOWN_DECODE_CHUNK_GROUPS
-        } else {
-            PAR_MLP_DECODE_CHUNK_GROUPS
-        };
+        let (min_par_groups, chunk_groups) = self.matmul_parallel_params();
         if groups_per_row <= min_par_groups {
             for (group_idx, dst) in dst.chunks_mut(X16).enumerate() {
-                let block_base = group_idx * self.k_blocks * 2;
-                let blocks = &self.blocks[block_base..block_base + self.k_blocks * 2];
-                unsafe {
-                    if use_pair_kernel {
-                        dot_q4k_q8k_mlp_pair_x16(blocks, q8, dst)
-                    } else {
-                        dot_q4k_q8k_mlp_x16(blocks, q8, dst)
-                    }
-                };
+                unsafe { self.matmul_group_q8(group_idx, q8, dst) };
             }
         } else {
             dst.par_chunks_mut(X16 * chunk_groups).enumerate().for_each(
@@ -564,19 +611,94 @@ impl RepackedQ4KMlp {
                     let group_base = chunk_idx * chunk_groups;
                     for (group_offset, dst) in dst_chunk.chunks_mut(X16).enumerate() {
                         let group_idx = group_base + group_offset;
-                        let block_base = group_idx * self.k_blocks * 2;
-                        let blocks = &self.blocks[block_base..block_base + self.k_blocks * 2];
-                        unsafe {
-                            if use_pair_kernel {
-                                dot_q4k_q8k_mlp_pair_x16(blocks, q8, dst)
-                            } else {
-                                dot_q4k_q8k_mlp_x16(blocks, q8, dst)
-                            }
-                        };
+                        unsafe { self.matmul_group_q8(group_idx, q8, dst) };
                     }
                 },
             );
         }
+    }
+
+    fn matmul_pair_q8(
+        &self,
+        other: &Self,
+        q8: &[BlockQ8K],
+        dst: &mut [f32],
+        other_dst: &mut [f32],
+    ) {
+        debug_assert_eq!(self.n, other.n);
+        debug_assert_eq!(self.k, other.k);
+        debug_assert_eq!(self.k_blocks, other.k_blocks);
+        debug_assert_eq!(q8.len(), self.k_blocks);
+        debug_assert_eq!(dst.len(), self.n);
+        debug_assert_eq!(other_dst.len(), other.n);
+
+        let groups_per_row = self.n / X16;
+        let (min_par_groups, _) = self.matmul_parallel_params();
+        if groups_per_row <= min_par_groups {
+            for (group_idx, (dst, other_dst)) in dst
+                .chunks_mut(X16)
+                .zip(other_dst.chunks_mut(X16))
+                .enumerate()
+            {
+                unsafe {
+                    self.matmul_group_q8(group_idx, q8, dst);
+                    other.matmul_group_q8(group_idx, q8, other_dst);
+                }
+            }
+        } else {
+            let chunk_groups = self.pair_matmul_chunk_groups();
+            dst.par_chunks_mut(X16 * chunk_groups)
+                .zip(other_dst.par_chunks_mut(X16 * chunk_groups))
+                .enumerate()
+                .for_each(|(chunk_idx, (dst_chunk, other_dst_chunk))| {
+                    let group_base = chunk_idx * chunk_groups;
+                    for (group_offset, (dst, other_dst)) in dst_chunk
+                        .chunks_mut(X16)
+                        .zip(other_dst_chunk.chunks_mut(X16))
+                        .enumerate()
+                    {
+                        let group_idx = group_base + group_offset;
+                        unsafe {
+                            self.matmul_group_q8(group_idx, q8, dst);
+                            other.matmul_group_q8(group_idx, q8, other_dst);
+                        }
+                    }
+                });
+        }
+    }
+
+    fn matmul_parallel_params(&self) -> (usize, usize) {
+        if self.n == 3072 && self.k == 8192 {
+            (
+                MIN_PAR_MLP_DOWN_DECODE_GROUPS,
+                PAR_MLP_DOWN_DECODE_CHUNK_GROUPS,
+            )
+        } else {
+            (MIN_PAR_MLP_DECODE_GROUPS, PAR_MLP_DECODE_CHUNK_GROUPS)
+        }
+    }
+
+    fn pair_matmul_chunk_groups(&self) -> usize {
+        if self.n == 8192 && self.k == 3072 {
+            PAR_MLP_PAIR_DECODE_CHUNK_GROUPS
+        } else {
+            self.matmul_parallel_params().1
+        }
+    }
+
+    unsafe fn matmul_group_q8(&self, group_idx: usize, q8: &[BlockQ8K], dst: &mut [f32]) {
+        debug_assert_eq!(dst.len(), X16);
+        let block_base = group_idx * self.k_blocks * 2;
+        let blocks = &self.blocks[block_base..block_base + self.k_blocks * 2];
+        if self.use_pair_kernel_shape() {
+            dot_q4k_q8k_mlp_pair_x16(blocks, q8, dst)
+        } else {
+            dot_q4k_q8k_mlp_x16(blocks, q8, dst)
+        }
+    }
+
+    fn use_pair_kernel_shape(&self) -> bool {
+        (self.n == 8192 && self.k == 3072) || (self.n == 3072 && self.k == 8192)
     }
 }
 
@@ -1699,5 +1821,84 @@ mod tests {
             max_abs_diff <= 1e-5,
             "pairwise Q4_K MLP kernel differed from existing x16 kernel by {max_abs_diff}"
         );
+    }
+
+    fn random_repacked_q4k_mlp(n: usize, k_blocks: usize, seed: &mut u64) -> RepackedQ4KMlp {
+        assert_eq!(n % X16, 0);
+        let k = k_blocks * QK_K;
+        let mut rhs_blocks = vec![BlockQ4K::zeros(); n * k_blocks];
+        for row in 0..n {
+            let mut values = vec![0f32; k];
+            for value in values.iter_mut() {
+                *value = next_random(seed);
+            }
+            BlockQ4K::from_float(
+                &values,
+                &mut rhs_blocks[row * k_blocks..(row + 1) * k_blocks],
+            );
+        }
+
+        let mut blocks = Vec::with_capacity((n / X16) * k_blocks * 2);
+        for row_group in 0..n / X16 {
+            let row_base = row_group * X16 * k_blocks;
+            for half in 0..2 {
+                let half_base = row_base + half * X8 * k_blocks;
+                for k_block in 0..k_blocks {
+                    let input = [
+                        &rhs_blocks[half_base + k_block],
+                        &rhs_blocks[half_base + k_blocks + k_block],
+                        &rhs_blocks[half_base + 2 * k_blocks + k_block],
+                        &rhs_blocks[half_base + 3 * k_blocks + k_block],
+                        &rhs_blocks[half_base + 4 * k_blocks + k_block],
+                        &rhs_blocks[half_base + 5 * k_blocks + k_block],
+                        &rhs_blocks[half_base + 6 * k_blocks + k_block],
+                        &rhs_blocks[half_base + 7 * k_blocks + k_block],
+                    ];
+                    blocks.push(BlockQ4KMlpX8::from_q4k_blocks(input));
+                }
+            }
+        }
+
+        RepackedQ4KMlp {
+            n,
+            k,
+            k_blocks,
+            blocks,
+        }
+    }
+
+    #[test]
+    fn q4k_mlp_pair_forward_matches_independent_matmuls() -> Result<()> {
+        let n = X16 * 2;
+        let k_blocks = 3;
+        let k = k_blocks * QK_K;
+        let mut seed = 0x0bad_f00d_1234_5678;
+        let gate = random_repacked_q4k_mlp(n, k_blocks, &mut seed);
+        let up = random_repacked_q4k_mlp(n, k_blocks, &mut seed);
+        let mut lhs = vec![0f32; k];
+        for value in lhs.iter_mut() {
+            *value = next_random(&mut seed);
+        }
+
+        let mut expected_gate = vec![0f32; n];
+        let mut expected_up = vec![0f32; n];
+        let mut actual_gate = vec![0f32; n];
+        let mut actual_up = vec![0f32; n];
+
+        gate.forward_f32_slice_into(&lhs, 1, &mut expected_gate)?;
+        up.forward_f32_slice_into(&lhs, 1, &mut expected_up)?;
+        gate.forward_pair_f32_slice_into(&up, &lhs, 1, &mut actual_gate, &mut actual_up)?;
+
+        let max_abs_diff = expected_gate
+            .iter()
+            .chain(expected_up.iter())
+            .zip(actual_gate.iter().chain(actual_up.iter()))
+            .map(|(expected, actual)| (expected - actual).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_abs_diff <= 1e-5,
+            "paired Q4_K MLP forward differed from independent matmuls by {max_abs_diff}"
+        );
+        Ok(())
     }
 }
