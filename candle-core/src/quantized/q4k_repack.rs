@@ -20,11 +20,10 @@ const Q4K_QS_X8: usize = QK_K * 4;
 const Q4K_MLP_SUBBLOCKS: usize = QK_K / 64;
 const Q4K_MLP_SCALE_BYTES: usize = Q4K_MLP_SUBBLOCKS * 2 * 16;
 const Q4K_MLP_MIN_BYTES: usize = Q4K_MLP_SUBBLOCKS * 16;
-// Keep decode and multi-row cutoffs aligned with the generic 4096-column matvec cutoff.
-// A 256-group decode cutoff regressed generated-token decode on this AVX2 host.
-const MIN_PAR_X8_DECODE_GROUPS: usize = 512;
+// Attention projections (n=3072) produce 384 groups; lower cutoff enables 4-thread decode.
+const MIN_PAR_X8_DECODE_GROUPS: usize = 192;
 const MIN_PAR_X8_GROUPS: usize = 512;
-const PAR_X8_DECODE_CHUNK_GROUPS: usize = 512;
+const PAR_X8_DECODE_CHUNK_GROUPS: usize = 96;
 const MIN_PAR_MLP_DECODE_GROUPS: usize = 256;
 const PAR_MLP_DECODE_CHUNK_GROUPS: usize = 256;
 // A paired gate/up task does twice the per-output-group work, so smaller chunks
