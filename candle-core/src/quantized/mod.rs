@@ -571,7 +571,9 @@ impl QTensor {
                 qtensor.repacked_q4k_x8 = q4k_repack::RepackedQ4Kx8::maybe_from_qtensor(&qtensor)?
                     .map(std::sync::Arc::new);
             }
-            if q6k_repack_policy_enabled(&qtensor) {
+            if std::env::var_os("CANDLE_DISABLE_Q6K_REPACK").is_none()
+                && q6k_repack_policy_enabled(&qtensor)
+            {
                 qtensor.repacked_q6k_x8 = q6k_repack::RepackedQ6Kx8::maybe_from_qtensor(&qtensor)?
                     .map(std::sync::Arc::new);
             }
@@ -1012,8 +1014,8 @@ fn q6k_repack_shape_policy_enabled(n: usize, k: usize) -> bool {
     target_feature = "avx2",
     target_feature = "fma"
 ))]
-fn q6k_repack_default_eligible_shape(_n: usize, _k: usize) -> bool {
-    false
+fn q6k_repack_default_eligible_shape(n: usize, k: usize) -> bool {
+    n % 8 == 0 && k % 256 == 0 && n <= 8192
 }
 
 #[cfg(test)]
@@ -1173,15 +1175,20 @@ mod tests {
     }
 
     #[test]
-    fn q6k_repack_default_policy_leaves_decode_shapes_generic() {
+    fn q6k_repack_default_policy_enables_eligible_shapes() {
         let _lock = Q6K_REPACK_TEST_ENV_LOCK.lock().unwrap();
         let _env = EnvGuard::force_q6k_repack(false);
-        for (n, k) in [(3072, 8192), (128256, 3072), (1024, 3072)] {
+        for (n, k) in [(3072, 8192), (1024, 3072)] {
             assert!(
-                !q6k_repack_shape_policy_enabled(n, k),
-                "Q6_K shape ({n}, {k}) should remain generic by default"
+                q6k_repack_shape_policy_enabled(n, k),
+                "Q6_K shape ({n}, {k}) should be enabled by default"
             );
         }
+        // Large n exceeds the default cap of 8192
+        assert!(
+            !q6k_repack_shape_policy_enabled(128256, 3072),
+            "Q6_K output projection (n=128256) should be generic by default"
+        );
     }
 
     #[test]
@@ -1197,19 +1204,16 @@ mod tests {
     }
 
     #[test]
-    fn q6k_repack_construction_is_force_only_and_structurally_gated() -> Result<()> {
+    fn q6k_repack_construction_enabled_by_default_for_eligible_shapes() -> Result<()> {
         let _lock = Q6K_REPACK_TEST_ENV_LOCK.lock().unwrap();
         let _env = EnvGuard::force_q6k_repack(false);
-        let generic = q6k_qtensor(16, 512)?;
-        assert!(generic.repacked_q6k_x8.is_none());
-        drop(_env);
+        // n=16 % 8 == 0, k=512 % 256 == 0 → eligible by default
+        let default_eligible = q6k_qtensor(16, 512)?;
+        assert!(default_eligible.repacked_q6k_x8.is_some());
 
-        let _env = EnvGuard::force_q6k_repack(true);
-        let forced = q6k_qtensor(16, 512)?;
-        assert!(forced.repacked_q6k_x8.is_some());
-
-        let fallback = q6k_qtensor(10, 512)?;
-        assert!(fallback.repacked_q6k_x8.is_none());
+        // n=10 % 8 != 0 → not eligible
+        let ineligible = q6k_qtensor(10, 512)?;
+        assert!(ineligible.repacked_q6k_x8.is_none());
         Ok(())
     }
 }

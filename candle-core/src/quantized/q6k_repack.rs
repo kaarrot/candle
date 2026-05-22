@@ -16,10 +16,7 @@ use core::arch::x86_64::*;
 const X8: usize = 8;
 const Q6K_SCALE_SIZE: usize = QK_K / 16;
 const Q6K_SCALES_X8: usize = Q6K_SCALE_SIZE * X8;
-const Q6K_QL_X8: usize = QK_K / 2 * X8;
-const Q6K_QH_X8: usize = QK_K / 4 * X8;
-const Q6K_QL_GROUP: usize = 16;
-const Q6K_QH_GROUP: usize = 8;
+const Q6K_DECODED_X8: usize = QK_K * X8;
 const MIN_PAR_X8_DECODE_GROUPS: usize = 128;
 const MIN_PAR_X8_GROUPS: usize = 512;
 const PAR_X8_DECODE_CHUNK_GROUPS: usize = 128;
@@ -83,16 +80,15 @@ pub(super) fn dump_profile() {
 
 #[derive(Clone, Debug)]
 #[repr(C)]
-struct BlockQ6Kx8 {
+struct BlockQ6Kx8Decoded {
     d: [f16; X8],
-    ql: [u8; Q6K_QL_X8],
-    qh: [u8; Q6K_QH_X8],
     scales: [i8; Q6K_SCALES_X8],
+    ql: [u8; Q6K_DECODED_X8],
 }
 
 const _: () = assert!(
-    std::mem::size_of::<BlockQ6Kx8>()
-        == std::mem::size_of::<f16>() * X8 + Q6K_QL_X8 + Q6K_QH_X8 + Q6K_SCALES_X8
+    std::mem::size_of::<BlockQ6Kx8Decoded>()
+        == std::mem::size_of::<f16>() * X8 + Q6K_SCALES_X8 + Q6K_DECODED_X8
 );
 
 #[derive(Clone, Debug)]
@@ -100,7 +96,7 @@ pub(super) struct RepackedQ6Kx8 {
     n: usize,
     k: usize,
     k_blocks: usize,
-    blocks: Vec<BlockQ6Kx8>,
+    blocks: Vec<BlockQ6Kx8Decoded>,
 }
 
 impl RepackedQ6Kx8 {
@@ -141,7 +137,7 @@ impl RepackedQ6Kx8 {
                     &src[row_base + 6 * k_blocks + k_block],
                     &src[row_base + 7 * k_blocks + k_block],
                 ];
-                blocks.push(BlockQ6Kx8::from_q6k_blocks(input));
+                blocks.push(BlockQ6Kx8Decoded::from_q6k_blocks(input));
             }
         }
 
@@ -269,7 +265,7 @@ impl RepackedQ6Kx8 {
                 for (group_idx, dst) in dst.chunks_mut(X8).enumerate() {
                     let blocks =
                         &self.blocks[group_idx * self.k_blocks..(group_idx + 1) * self.k_blocks];
-                    unsafe { dot_q6k_q8k_x8(blocks, q8_row, dst) };
+                    unsafe { dot_q6k_q8k_x8_decoded(blocks, q8_row, dst) };
                 }
             } else {
                 dst.par_chunks_mut(X8 * PAR_X8_DECODE_CHUNK_GROUPS)
@@ -280,7 +276,7 @@ impl RepackedQ6Kx8 {
                             let group_idx = group_base + group_offset;
                             let blocks = &self.blocks
                                 [group_idx * self.k_blocks..(group_idx + 1) * self.k_blocks];
-                            unsafe { dot_q6k_q8k_x8(blocks, q8_row, dst) };
+                            unsafe { dot_q6k_q8k_x8_decoded(blocks, q8_row, dst) };
                         }
                     });
             }
@@ -294,7 +290,7 @@ impl RepackedQ6Kx8 {
                 let q8_row = &q8[row_idx * self.k_blocks..(row_idx + 1) * self.k_blocks];
                 let blocks =
                     &self.blocks[group_idx * self.k_blocks..(group_idx + 1) * self.k_blocks];
-                unsafe { dot_q6k_q8k_x8(blocks, q8_row, dst) };
+                unsafe { dot_q6k_q8k_x8_decoded(blocks, q8_row, dst) };
             }
             return;
         }
@@ -308,18 +304,17 @@ impl RepackedQ6Kx8 {
                 let q8_row = &q8[row_idx * self.k_blocks..(row_idx + 1) * self.k_blocks];
                 let blocks =
                     &self.blocks[group_idx * self.k_blocks..(group_idx + 1) * self.k_blocks];
-                unsafe { dot_q6k_q8k_x8(blocks, q8_row, dst) };
+                unsafe { dot_q6k_q8k_x8_decoded(blocks, q8_row, dst) };
             });
     }
 }
 
-impl BlockQ6Kx8 {
+impl BlockQ6Kx8Decoded {
     fn from_q6k_blocks(input: [&BlockQ6K; X8]) -> Self {
         let mut out = Self {
             d: [f16::ZERO; X8],
-            ql: [0u8; Q6K_QL_X8],
-            qh: [0u8; Q6K_QH_X8],
             scales: [0i8; Q6K_SCALES_X8],
+            ql: [0u8; Q6K_DECODED_X8],
         };
 
         for row in 0..X8 {
@@ -333,21 +328,14 @@ impl BlockQ6Kx8 {
             for half in 0..2 {
                 let elem_offset = sub_block * 16 + half * 8;
                 for quad in 0..2 {
-                    let ql_offset = q6k_x8_ql_offset(sub_block, half, quad);
-                    let qh_offset = q6k_x8_qh_offset(sub_block, half, quad);
+                    let group_idx = q6k_x8_group_index(sub_block, half, quad);
+                    let group_base = group_idx * 32;
                     for row_in_quad in 0..4 {
                         let row = quad * 4 + row_in_quad;
-                        let mut ql = [0u8; 4];
-                        let mut qh = [0u8; 2];
                         for elem in 0..8 {
-                            let q = q6k_value(input[row], elem_offset + elem);
-                            ql[elem / 2] |= (q & 0x0f) << ((elem & 1) * 4);
-                            qh[elem / 4] |= (q >> 4) << ((elem & 3) * 2);
+                            out.ql[group_base + row_in_quad * 8 + elem] =
+                                q6k_value(input[row], elem_offset + elem);
                         }
-                        out.ql[ql_offset + row_in_quad * 4..ql_offset + (row_in_quad + 1) * 4]
-                            .copy_from_slice(&ql);
-                        out.qh[qh_offset + row_in_quad * 2..qh_offset + (row_in_quad + 1) * 2]
-                            .copy_from_slice(&qh);
                     }
                 }
             }
@@ -365,20 +353,22 @@ fn with_q8_scratch<T>(len: usize, f: impl FnOnce(&mut [BlockQ8K]) -> T) -> T {
     })
 }
 
-unsafe fn dot_q6k_q8k_x8(blocks: &[BlockQ6Kx8], q8: &[BlockQ8K], dst: &mut [f32]) {
+unsafe fn dot_q6k_q8k_x8_decoded(
+    blocks: &[BlockQ6Kx8Decoded],
+    q8: &[BlockQ8K],
+    dst: &mut [f32],
+) {
     debug_assert_eq!(blocks.len(), q8.len());
     debug_assert_eq!(dst.len(), X8);
 
     let ones = _mm256_set1_epi16(1);
-    let m4b = _mm_set1_epi8(0x0f);
-    let qh_lut_lo = _mm_loadu_si128(QH_LUT_LO.as_ptr() as *const __m128i);
-    let qh_lut_hi = _mm_loadu_si128(QH_LUT_HI.as_ptr() as *const __m128i);
     let mut acc_lo = _mm256_setzero_ps();
     let mut acc_hi = _mm256_setzero_ps();
 
     for (b, a) in blocks.iter().zip(q8.iter()) {
         let mut sumi_lo = _mm256_setzero_si256();
         let mut sumi_hi = _mm256_setzero_si256();
+        let ql = b.ql.as_ptr();
 
         for sub_block in 0..Q6K_SCALE_SIZE {
             let (scale_lo, scale_sub_lo) = scale_vecs(&b.scales, 0, sub_block);
@@ -388,10 +378,14 @@ unsafe fn dot_q6k_q8k_x8(blocks: &[BlockQ6Kx8], q8: &[BlockQ8K], dst: &mut [f32]
             let q8_0 = q8_half_repeated(a.qs.as_ptr().add(sub_block * 16));
             let q8_1 = q8_half_repeated(a.qs.as_ptr().add(sub_block * 16 + 8));
 
-            let q_lo_0 = load_q6k_x8_group(b, sub_block, 0, 0, m4b, qh_lut_lo, qh_lut_hi);
-            let q_lo_1 = load_q6k_x8_group(b, sub_block, 1, 0, m4b, qh_lut_lo, qh_lut_hi);
-            let q_hi_0 = load_q6k_x8_group(b, sub_block, 0, 1, m4b, qh_lut_lo, qh_lut_hi);
-            let q_hi_1 = load_q6k_x8_group(b, sub_block, 1, 1, m4b, qh_lut_lo, qh_lut_hi);
+            // Each group occupies 32 bytes (4 rows × 8 elements). Group indices for this
+            // sub_block: half=0,quad=0 → base+0; half=0,quad=1 → base+32;
+            //            half=1,quad=0 → base+64; half=1,quad=1 → base+96.
+            let base = sub_block * 128;
+            let q_lo_0 = _mm256_loadu_si256(ql.add(base) as *const __m256i);
+            let q_hi_0 = _mm256_loadu_si256(ql.add(base + 32) as *const __m256i);
+            let q_lo_1 = _mm256_loadu_si256(ql.add(base + 64) as *const __m256i);
+            let q_hi_1 = _mm256_loadu_si256(ql.add(base + 96) as *const __m256i);
 
             let p_lo_0 = _mm256_madd_epi16(_mm256_maddubs_epi16(q_lo_0, q8_0), ones);
             let p_lo_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q_lo_1, q8_1), ones);
@@ -453,78 +447,8 @@ fn q6k_x8_group_index(sub_block: usize, half: usize, quad: usize) -> usize {
 }
 
 #[inline(always)]
-fn q6k_x8_ql_offset(sub_block: usize, half: usize, quad: usize) -> usize {
-    q6k_x8_group_index(sub_block, half, quad) * Q6K_QL_GROUP
-}
-
-#[inline(always)]
-fn q6k_x8_qh_offset(sub_block: usize, half: usize, quad: usize) -> usize {
-    q6k_x8_group_index(sub_block, half, quad) * Q6K_QH_GROUP
-}
-
-#[inline(always)]
 fn q6k_x8_scale_offset(sub_block: usize, row: usize) -> usize {
     sub_block * X8 + row
-}
-
-const QH_LUT_LO: [u8; 16] = [0, 16, 32, 48, 0, 16, 32, 48, 0, 16, 32, 48, 0, 16, 32, 48];
-const QH_LUT_HI: [u8; 16] = [0, 0, 0, 0, 16, 16, 16, 16, 32, 32, 32, 32, 48, 48, 48, 48];
-
-#[inline(always)]
-unsafe fn load_q6k_x8_group(
-    block: &BlockQ6Kx8,
-    sub_block: usize,
-    half: usize,
-    quad: usize,
-    m4b: __m128i,
-    qh_lut_lo: __m128i,
-    qh_lut_hi: __m128i,
-) -> __m256i {
-    let ql = block
-        .ql
-        .as_ptr()
-        .add(q6k_x8_ql_offset(sub_block, half, quad));
-    let qh = block
-        .qh
-        .as_ptr()
-        .add(q6k_x8_qh_offset(sub_block, half, quad));
-    unpack_q6k_x8_group(ql, qh, m4b, qh_lut_lo, qh_lut_hi)
-}
-
-#[inline(always)]
-unsafe fn unpack_q6k_x8_group(
-    ql: *const u8,
-    qh: *const u8,
-    m4b: __m128i,
-    qh_lut_lo: __m128i,
-    qh_lut_hi: __m128i,
-) -> __m256i {
-    let ql = _mm_loadu_si128(ql as *const __m128i);
-    let ql_lo = _mm_and_si128(ql, m4b);
-    let ql_hi = _mm_and_si128(_mm_srli_epi16::<4>(ql), m4b);
-    let ql_lo_rows = _mm_unpacklo_epi8(ql_lo, ql_hi);
-    let ql_hi_rows = _mm_unpackhi_epi8(ql_lo, ql_hi);
-    let ql = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(ql_lo_rows), ql_hi_rows);
-    _mm256_or_si256(ql, unpack_q6k_x8_high_bits(qh, m4b, qh_lut_lo, qh_lut_hi))
-}
-
-#[inline(always)]
-unsafe fn unpack_q6k_x8_high_bits(
-    qh: *const u8,
-    m4b: __m128i,
-    lut_lo: __m128i,
-    lut_hi: __m128i,
-) -> __m256i {
-    let qh = _mm_loadl_epi64(qh as *const __m128i);
-    let qh_lo = _mm_and_si128(qh, m4b);
-    let qh_hi = _mm_and_si128(_mm_srli_epi16::<4>(qh), m4b);
-    let qh_nibbles = _mm_unpacklo_epi8(qh_lo, qh_hi);
-
-    let bits_lo = _mm_shuffle_epi8(lut_lo, qh_nibbles);
-    let bits_hi = _mm_shuffle_epi8(lut_hi, qh_nibbles);
-    let out_lo = _mm_unpacklo_epi8(bits_lo, bits_hi);
-    let out_hi = _mm_unpackhi_epi8(bits_lo, bits_hi);
-    _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(out_lo), out_hi)
 }
 
 #[inline(always)]
