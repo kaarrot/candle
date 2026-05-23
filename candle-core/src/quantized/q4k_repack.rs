@@ -15,7 +15,7 @@ use core::arch::x86_64::*;
 
 const X8: usize = 8;
 const X16: usize = 16;
-const K_SCALE_SIZE_X8: usize = 96;
+const K_SCALE_SIZE_X8: usize = 128;
 const Q4K_QS_X8: usize = QK_K * 4;
 const Q4K_MLP_SUBBLOCKS: usize = QK_K / 64;
 const Q4K_MLP_SCALE_BYTES: usize = Q4K_MLP_SUBBLOCKS * 2 * 16;
@@ -94,7 +94,10 @@ pub(super) fn dump_profile() {
 struct BlockQ4Kx8 {
     d: [f16; X8],
     dmin: [f16; X8],
+    // Pre-expanded: 8 Q4K sub-block chunks, each 16 bytes = [s0..s7, m0..m7].
+    // Layout matches `_mm_loadu_si128` → `_mm_shuffle_epi8(..., scale_mask)` in the kernel.
     scales: [u8; K_SCALE_SIZE_X8],
+    _pad: [u8; 32], // padding to keep size a multiple of 64 bytes
     qs: [u8; Q4K_QS_X8],
 }
 
@@ -710,6 +713,7 @@ impl BlockQ4Kx8 {
             d: [f16::ZERO; X8],
             dmin: [f16::ZERO; X8],
             scales: [0u8; K_SCALE_SIZE_X8],
+            _pad: [0u8; 32],
             qs: [0u8; Q4K_QS_X8],
         };
 
@@ -728,24 +732,19 @@ impl BlockQ4Kx8 {
                 .copy_from_slice(&input[src_id].qs[src_offset..src_offset + interleave]);
         }
 
-        let mut s = [0u8; X8];
-        let mut m = [0u8; X8];
-        for i in 0..4 {
-            for j in 0..X8 {
-                s[j] = input[j].scales[i] & 63;
-                m[j] = input[j].scales[i + 4] & 63;
-            }
-            pack_scales_8(&mut out.scales[i * 12..i * 12 + 12], &s, &m);
+        let mut decoded_scales = [[0u8; QK_K / 32]; X8];
+        let mut decoded_mins = [[0u8; QK_K / 32]; X8];
+        for row in 0..X8 {
+            let (sc, mn) = decode_q4k_scales(input[row]);
+            decoded_scales[row] = sc;
+            decoded_mins[row] = mn;
         }
-
-        for i in 0..4 {
-            for j in 0..X8 {
-                s[j] = ((input[j].scales[i] & 192) >> 2) | (input[j].scales[i + 8] & 15);
-                m[j] =
-                    ((input[j].scales[i + 4] & 192) >> 2) | ((input[j].scales[i + 8] & 240) >> 4);
+        for qk_sb in 0..8 {
+            let dst = &mut out.scales[qk_sb * 16..qk_sb * 16 + 16];
+            for row in 0..X8 {
+                dst[row] = decoded_scales[row][qk_sb];
+                dst[row + 8] = decoded_mins[row][qk_sb];
             }
-            let offset = i * 12 + 48;
-            pack_scales_8(&mut out.scales[offset..offset + 12], &s, &m);
         }
 
         out
@@ -842,20 +841,6 @@ fn encode_mlp_min_vec(
     }
 }
 
-fn pack_scales_8(dst: &mut [u8], s: &[u8; X8], m: &[u8; X8]) {
-    dst[0] = (s[0] & 63) + ((s[4] & 48) << 2);
-    dst[1] = (s[1] & 63) + ((s[5] & 48) << 2);
-    dst[2] = (s[2] & 63) + ((s[6] & 48) << 2);
-    dst[3] = (s[3] & 63) + ((s[7] & 48) << 2);
-    dst[4] = (m[0] & 63) + ((m[4] & 48) << 2);
-    dst[5] = (m[1] & 63) + ((m[5] & 48) << 2);
-    dst[6] = (m[2] & 63) + ((m[6] & 48) << 2);
-    dst[7] = (m[3] & 63) + ((m[7] & 48) << 2);
-    dst[8] = (s[4] & 15) + ((m[4] & 15) << 4);
-    dst[9] = (s[5] & 15) + ((m[5] & 15) << 4);
-    dst[10] = (s[6] & 15) + ((m[6] & 15) << 4);
-    dst[11] = (s[7] & 15) + ((m[7] & 15) << 4);
-}
 
 fn with_q8_scratch<T>(len: usize, f: impl FnOnce(&mut [BlockQ8K]) -> T) -> T {
     Q8_SCRATCH.with(|scratch| {
@@ -1475,24 +1460,13 @@ unsafe fn dot_q4k_q8k_x8(blocks: &[BlockQ4Kx8], q8: &[BlockQ8K], dst: &mut [f32]
             let rhs_vec_0123_13 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_0123_3), m4b);
             let rhs_vec_4567_13 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_4567_3), m4b);
 
-            let utmp_0 = unpack_scales(&b.scales[24 * sb..24 * sb + 12]);
-            let utmp_1 = unpack_scales(&b.scales[12 + sb * 24..24 + sb * 24]);
-
-            let mins_and_scales_0 = _mm_set_epi32(
-                utmp_0[3] as i32,
-                utmp_0[2] as i32,
-                utmp_0[1] as i32,
-                utmp_0[0] as i32,
-            );
+            let mins_and_scales_0 =
+                _mm_loadu_si128(b.scales.as_ptr().add(sb * 32) as *const __m128i);
             let scales_rearrange_0 = _mm_shuffle_epi8(mins_and_scales_0, scale_mask);
             let scales_0 = _mm256_cvtepu8_epi16(scales_rearrange_0);
 
-            let mins_and_scales_1 = _mm_set_epi32(
-                utmp_1[3] as i32,
-                utmp_1[2] as i32,
-                utmp_1[1] as i32,
-                utmp_1[0] as i32,
-            );
+            let mins_and_scales_1 =
+                _mm_loadu_si128(b.scales.as_ptr().add(sb * 32 + 16) as *const __m128i);
             let scales_rearrange_1 = _mm_shuffle_epi8(mins_and_scales_1, scale_mask);
             let scales_1 = _mm256_cvtepu8_epi16(scales_rearrange_1);
 
@@ -1670,27 +1644,6 @@ unsafe fn load_f16x8_rearranged(values: &[f16; X8]) -> __m256 {
         values[7].to_f32(),
     ];
     _mm256_loadu_ps(values.as_ptr())
-}
-
-#[inline(always)]
-fn unpack_scales(bytes: &[u8]) -> [u32; 4] {
-    debug_assert_eq!(bytes.len(), 12);
-    const KMASK1: u32 = 0x3f3f3f3f;
-    const KMASK2: u32 = 0x0f0f0f0f;
-    const KMASK3: u32 = 0x03030303;
-
-    let mut utmp = [
-        u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-        u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-        0,
-    ];
-    utmp[3] = ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4);
-    let uaux = utmp[1] & KMASK1;
-    utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
-    utmp[2] = uaux;
-    utmp[0] &= KMASK1;
-    utmp
 }
 
 #[cfg(test)]
