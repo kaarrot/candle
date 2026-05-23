@@ -1081,11 +1081,7 @@ fn decode_attention_f32_q_f16_kv_cpu(
             max_score = max_score.max(scaled);
         }
 
-        let mut denom = 0f32;
-        for score in scores.iter_mut() {
-            *score = (*score - max_score).exp();
-            denom += *score;
-        }
+        let denom = softmax_inplace_sub_max_f32(&mut scores, max_score);
         if denom == 0.0 {
             continue;
         }
@@ -1523,6 +1519,165 @@ unsafe fn accumulate_weighted_f16_avx2(weight: f32, v: &[f16], out: &mut [f32]) 
     }
 }
 
+// Cephes-style AVX2 exp(x), accurate to ~1 ULP for x in [-87, 88]. Inputs
+// outside the safe range are clamped so the result is a normal float (0 or
+// finite max), matching the behaviour we want for softmax and sigmoid.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_ps_avx2(x: __m256) -> __m256 {
+    let exp_hi = _mm256_set1_ps(88.376_26);
+    let exp_lo = _mm256_set1_ps(-88.376_26);
+    let log2ef = _mm256_set1_ps(1.442_695_04);
+    let exp_c1 = _mm256_set1_ps(0.693_359_4);
+    let exp_c2 = _mm256_set1_ps(-2.121_944_4e-4);
+    let one = _mm256_set1_ps(1.0);
+
+    let x = _mm256_min_ps(x, exp_hi);
+    let x = _mm256_max_ps(x, exp_lo);
+
+    let fx = _mm256_mul_ps(x, log2ef);
+    let n_int = _mm256_cvtps_epi32(fx);
+    let n_f = _mm256_cvtepi32_ps(n_int);
+
+    let tmp = _mm256_mul_ps(n_f, exp_c1);
+    let z = _mm256_mul_ps(n_f, exp_c2);
+    let r = _mm256_sub_ps(x, tmp);
+    let r = _mm256_sub_ps(r, z);
+
+    let p0 = _mm256_set1_ps(1.987_569_15e-4);
+    let p1 = _mm256_set1_ps(1.398_199_95e-3);
+    let p2 = _mm256_set1_ps(8.333_452e-3);
+    let p3 = _mm256_set1_ps(4.166_579_6e-2);
+    let p4 = _mm256_set1_ps(1.666_666_5e-1);
+    let p5 = _mm256_set1_ps(5.000_000_1e-1);
+
+    let y = _mm256_fmadd_ps(p0, r, p1);
+    let y = _mm256_fmadd_ps(y, r, p2);
+    let y = _mm256_fmadd_ps(y, r, p3);
+    let y = _mm256_fmadd_ps(y, r, p4);
+    let y = _mm256_fmadd_ps(y, r, p5);
+    let rr = _mm256_mul_ps(r, r);
+    let y = _mm256_fmadd_ps(y, rr, r);
+    let y = _mm256_add_ps(y, one);
+
+    let n_biased = _mm256_add_epi32(n_int, _mm256_set1_epi32(0x7f));
+    let pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(n_biased, 23));
+    _mm256_mul_ps(y, pow2n)
+}
+
+fn silu_mul_f32(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    debug_assert_eq!(gate.len(), up.len());
+    debug_assert_eq!(gate.len(), out.len());
+    if x86_avx2_fma_enabled() {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        unsafe {
+            silu_mul_f32_avx2(gate, up, out);
+            return;
+        }
+    }
+    for ((dst, &g), &u) in out.iter_mut().zip(gate.iter()).zip(up.iter()) {
+        *dst = (g / (1.0 + (-g).exp())) * u;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn silu_mul_f32_avx2(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    let one = _mm256_set1_ps(1.0);
+    let zero = _mm256_setzero_ps();
+    let mut idx = 0;
+    while idx + 8 <= gate.len() {
+        let g = _mm256_loadu_ps(gate.as_ptr().add(idx));
+        let u = _mm256_loadu_ps(up.as_ptr().add(idx));
+        let neg_g = _mm256_sub_ps(zero, g);
+        let exp_neg_g = exp_ps_avx2(neg_g);
+        let denom = _mm256_add_ps(one, exp_neg_g);
+        let silu = _mm256_div_ps(g, denom);
+        _mm256_storeu_ps(out.as_mut_ptr().add(idx), _mm256_mul_ps(silu, u));
+        idx += 8;
+    }
+    while idx < gate.len() {
+        let g = gate[idx];
+        out[idx] = (g / (1.0 + (-g).exp())) * up[idx];
+        idx += 1;
+    }
+}
+
+fn add_assign_f32(dst: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    if x86_avx2_fma_enabled() {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        unsafe {
+            add_assign_f32_avx2(dst, src);
+            return;
+        }
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += s;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn add_assign_f32_avx2(dst: &mut [f32], src: &[f32]) {
+    let mut idx = 0;
+    while idx + 8 <= dst.len() {
+        let d = _mm256_loadu_ps(dst.as_ptr().add(idx));
+        let s = _mm256_loadu_ps(src.as_ptr().add(idx));
+        _mm256_storeu_ps(dst.as_mut_ptr().add(idx), _mm256_add_ps(d, s));
+        idx += 8;
+    }
+    while idx < dst.len() {
+        dst[idx] += src[idx];
+        idx += 1;
+    }
+}
+
+// Writes `(score - max_score).exp()` back to `scores` and returns the sum of
+// the exponentiated values (the softmax denominator).
+fn softmax_inplace_sub_max_f32(scores: &mut [f32], max_score: f32) -> f32 {
+    if x86_avx2_fma_enabled() {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        unsafe {
+            return softmax_inplace_sub_max_f32_avx2(scores, max_score);
+        }
+    }
+    let mut denom = 0f32;
+    for score in scores.iter_mut() {
+        let e = (*score - max_score).exp();
+        *score = e;
+        denom += e;
+    }
+    denom
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn softmax_inplace_sub_max_f32_avx2(scores: &mut [f32], max_score: f32) -> f32 {
+    let max_v = _mm256_set1_ps(max_score);
+    let mut acc = _mm256_setzero_ps();
+    let mut idx = 0;
+    while idx + 8 <= scores.len() {
+        let s = _mm256_loadu_ps(scores.as_ptr().add(idx));
+        let r = _mm256_sub_ps(s, max_v);
+        let e = exp_ps_avx2(r);
+        _mm256_storeu_ps(scores.as_mut_ptr().add(idx), e);
+        acc = _mm256_add_ps(acc, e);
+        idx += 8;
+    }
+    let mut tmp = [0f32; 8];
+    _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
+    let mut denom = tmp.iter().sum::<f32>();
+    while idx < scores.len() {
+        let e = (scores[idx] - max_score).exp();
+        scores[idx] = e;
+        denom += e;
+        idx += 1;
+    }
+    denom
+}
+
 fn decode_attention_f32_q_cpu_f16_kv_cache(
     q: &[f32],
     cache: &CpuDecodeLayerKvCache,
@@ -1571,11 +1726,7 @@ fn decode_attention_f32_q_cpu_f16_kv_cache(
             max_score = max_score.max(scaled);
         }
 
-        let mut denom = 0f32;
-        for score in scores.iter_mut() {
-            *score = (*score - max_score).exp();
-            denom += *score;
-        }
+        let denom = softmax_inplace_sub_max_f32(scores, max_score);
         if denom == 0.0 {
             continue;
         }
@@ -2209,9 +2360,7 @@ impl ModelWeights {
                 &mut scratch.attn_out,
             )?;
             decode_profile::record("cpu_decode_attn_residual_add", || {
-                for idx in 0..hidden_dim {
-                    scratch.hidden[idx] += scratch.attn_out[idx];
-                }
+                add_assign_f32(&mut scratch.hidden, &scratch.attn_out);
                 Ok(())
             })?;
 
@@ -2255,10 +2404,7 @@ impl ModelWeights {
                 )?;
             }
             decode_profile::record("cpu_decode_mlp_silu_mul", || {
-                for idx in 0..intermediate_dim {
-                    let gate = scratch.mlp_gate[idx];
-                    scratch.mlp_hidden[idx] = (gate / (1.0 + (-gate).exp())) * scratch.mlp_up[idx];
-                }
+                silu_mul_f32(&scratch.mlp_gate, &scratch.mlp_up, &mut scratch.mlp_hidden);
                 Ok(())
             })?;
             scratch.mlp_down.resize(hidden_dim, 0.0);
@@ -2269,9 +2415,7 @@ impl ModelWeights {
                 &mut scratch.mlp_down,
             )?;
             decode_profile::record("cpu_decode_mlp_residual_add", || {
-                for idx in 0..hidden_dim {
-                    scratch.hidden[idx] += scratch.mlp_down[idx];
-                }
+                add_assign_f32(&mut scratch.hidden, &scratch.mlp_down);
                 Ok(())
             })?;
         }
@@ -2363,11 +2507,12 @@ impl ModelWeights {
 #[cfg(test)]
 mod tests {
     use super::{
-        attention_with_repeat_kv, copy_embedding_row_f32, decode_attention_f32_q_cpu_f16_kv_cache,
-        decode_attention_f32_q_f16_kv_cpu, decode_attention_without_repeat_kv, decode_fastpath,
-        precomput_freqs_cis, rope_i_decode_f32_cpu, write_kv_cache, CpuDecodeLayerKvCache,
-        CpuDecodeScratch, LayerWeights, Mlp, MlpOrMoe, ModelWeights, QMatMul,
-        KV_CACHE_MIN_CAPACITY,
+        add_assign_f32, attention_with_repeat_kv, copy_embedding_row_f32,
+        decode_attention_f32_q_cpu_f16_kv_cache, decode_attention_f32_q_f16_kv_cpu,
+        decode_attention_without_repeat_kv, decode_fastpath, precomput_freqs_cis,
+        rope_i_decode_f32_cpu, silu_mul_f32, softmax_inplace_sub_max_f32, write_kv_cache,
+        CpuDecodeLayerKvCache, CpuDecodeScratch, LayerWeights, Mlp, MlpOrMoe, ModelWeights,
+        QMatMul, KV_CACHE_MIN_CAPACITY,
     };
     use crate::quantized_nn::RmsNorm;
     use crate::utils::build_causal_mask;
@@ -2894,5 +3039,105 @@ mod tests {
         let broadcasted = mask.broadcast_as(att_shape.as_slice())?;
         assert_eq!(broadcasted.dims(), att_shape);
         Ok(())
+    }
+
+    fn silu_mul_reference(gate: &[f32], up: &[f32]) -> Vec<f32> {
+        gate.iter()
+            .zip(up.iter())
+            .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+            .collect()
+    }
+
+    #[test]
+    fn silu_mul_f32_matches_scalar_reference() {
+        // Use lengths that exercise both the 8-lane main loop and the scalar tail.
+        let lengths = [8usize, 16, 31, 1024, 8192, 8195];
+        for len in lengths {
+            let mut rng = StdRng::seed_from_u64(1729 + len as u64);
+            let gate: Vec<f32> = (0..len).map(|_| rng.random::<f32>() * 20.0 - 10.0).collect();
+            let up: Vec<f32> = (0..len).map(|_| rng.random::<f32>() * 4.0 - 2.0).collect();
+            let expected = silu_mul_reference(&gate, &up);
+            let mut actual = vec![0f32; len];
+            silu_mul_f32(&gate, &up, &mut actual);
+            let max_abs_diff = actual
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            let max_rel_diff = actual
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| {
+                    let denom = b.abs().max(1e-6);
+                    (a - b).abs() / denom
+                })
+                .fold(0f32, f32::max);
+            assert!(
+                max_abs_diff < 1e-4 || max_rel_diff < 1e-4,
+                "silu_mul len={len}: max_abs={max_abs_diff} max_rel={max_rel_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn silu_mul_f32_handles_extreme_inputs() {
+        let gate = vec![-100.0f32, -20.0, -0.5, 0.0, 0.5, 20.0, 100.0, 7.5];
+        let up = vec![1.0f32; gate.len()];
+        let mut actual = vec![0f32; gate.len()];
+        silu_mul_f32(&gate, &up, &mut actual);
+        // Far negative: ≈ 0. Far positive: ≈ gate. Zero: 0.
+        assert!(actual[0].abs() < 1e-6, "silu(-100) ≈ 0, got {}", actual[0]);
+        assert!((actual[1]).abs() < 1e-6, "silu(-20) ≈ 0, got {}", actual[1]);
+        assert!(actual[3].abs() < 1e-6, "silu(0) = 0, got {}", actual[3]);
+        assert!(
+            (actual[6] - 100.0).abs() < 1e-3,
+            "silu(100) ≈ 100, got {}",
+            actual[6]
+        );
+    }
+
+    #[test]
+    fn add_assign_f32_matches_scalar_reference() {
+        for len in [8usize, 17, 31, 3072, 3079] {
+            let mut rng = StdRng::seed_from_u64(99 + len as u64);
+            let src: Vec<f32> = (0..len).map(|_| rng.random::<f32>() - 0.5).collect();
+            let initial: Vec<f32> = (0..len).map(|_| rng.random::<f32>() - 0.5).collect();
+            let expected: Vec<f32> = initial.iter().zip(&src).map(|(a, b)| a + b).collect();
+            let mut actual = initial.clone();
+            add_assign_f32(&mut actual, &src);
+            for (a, b) in actual.iter().zip(expected.iter()) {
+                assert!((a - b).abs() < 1e-6, "add_assign len={len}: {a} vs {b}");
+            }
+        }
+    }
+
+    fn softmax_reference(scores: &[f32], max_score: f32) -> (Vec<f32>, f32) {
+        let exps: Vec<f32> = scores.iter().map(|s| (s - max_score).exp()).collect();
+        let denom: f32 = exps.iter().sum();
+        (exps, denom)
+    }
+
+    #[test]
+    fn softmax_inplace_sub_max_f32_matches_scalar_reference() {
+        for len in [8usize, 17, 33, 200, 1024] {
+            let mut rng = StdRng::seed_from_u64(31 + len as u64);
+            let scores: Vec<f32> = (0..len).map(|_| rng.random::<f32>() * 20.0 - 10.0).collect();
+            let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let (expected, expected_denom) = softmax_reference(&scores, max_score);
+            let mut actual = scores.clone();
+            let actual_denom = softmax_inplace_sub_max_f32(&mut actual, max_score);
+            for (a, b) in actual.iter().zip(expected.iter()) {
+                let rel = (a - b).abs() / b.abs().max(1e-6);
+                assert!(
+                    rel < 1e-4,
+                    "softmax len={len}: a={a} b={b} rel={rel}"
+                );
+            }
+            let denom_rel = (actual_denom - expected_denom).abs() / expected_denom.abs().max(1e-6);
+            assert!(
+                denom_rel < 1e-4,
+                "softmax denom len={len}: actual={actual_denom} expected={expected_denom}"
+            );
+        }
     }
 }
