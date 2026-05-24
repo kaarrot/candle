@@ -48,9 +48,16 @@ struct QMatMul {
 
 impl QMatMul {
     fn from_qtensor_named(qtensor: QTensor, profile_name: &'static str) -> Result<Self> {
+        Self::from_arc_named(std::sync::Arc::new(qtensor), profile_name)
+    }
+
+    fn from_arc_named(
+        qtensor: std::sync::Arc<QTensor>,
+        profile_name: &'static str,
+    ) -> Result<Self> {
         let dtype = qtensor.dtype();
         let weight_shape = qtensor.shape().dims().to_vec();
-        let inner = candle::quantized::QMatMul::from_qtensor(qtensor)?;
+        let inner = candle::quantized::QMatMul::from_arc(qtensor)?;
         let span = tracing::span!(tracing::Level::TRACE, "qmatmul");
         Ok(Self {
             inner,
@@ -1229,6 +1236,79 @@ fn embedding_cpu_f32_eligible(embedding: &Embedding) -> bool {
     embeddings.device().is_cpu() && embeddings.dtype() == DType::F32 && embeddings.dims().len() == 2
 }
 
+/// Holds the token embedding table either lazily (as a quantized tensor with
+/// per-row dequant on demand) or eagerly (as the dequantized f32 matrix).
+/// The lazy variant skips materialising the ~1.5 GiB f32 matrix for
+/// 128k-vocab × 3072-hidden models at load time; the eager variant exists
+/// for the legacy ggml-file load path and for tied-embedding models where
+/// the QTensor is moved into the output projection.
+#[derive(Debug, Clone)]
+pub(super) enum TokEmbeddings {
+    Lazy(std::sync::Arc<QTensor>),
+    Eager(Embedding),
+}
+
+impl TokEmbeddings {
+    fn dims2(&self) -> Result<(usize, usize)> {
+        match self {
+            Self::Lazy(q) => q.shape().dims2(),
+            Self::Eager(e) => e.embeddings().dims2(),
+        }
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Lazy(q) => embed_tokens_lazy(q, x),
+            Self::Eager(e) => e.forward(x),
+        }
+    }
+
+    fn copy_row_f32_into(&self, token_id: usize, dst: &mut [f32]) -> Result<()> {
+        match self {
+            Self::Lazy(q) => q.dequantize_row_into_f32(token_id, dst),
+            Self::Eager(e) => copy_embedding_row_f32(e, token_id, dst),
+        }
+    }
+
+    fn cpu_decode_eligible(&self) -> bool {
+        match self {
+            Self::Lazy(q) => q.device().is_cpu() && q.shape().dims2().is_ok(),
+            Self::Eager(e) => embedding_cpu_f32_eligible(e),
+        }
+    }
+}
+
+fn embed_tokens_lazy(q: &QTensor, x: &Tensor) -> Result<Tensor> {
+    let dims = x.dims();
+    if dims.len() != 2 {
+        candle::bail!("token id tensor must be 2D, got {dims:?}")
+    }
+    let (b_sz, seq_len) = (dims[0], dims[1]);
+    let (_vocab, hidden_dim) = q.shape().dims2()?;
+    let flat = x.flatten_all()?;
+    let token_ids: Vec<usize> = match flat.dtype() {
+        DType::U32 => flat.to_vec1::<u32>()?.into_iter().map(|v| v as usize).collect(),
+        DType::U8 => flat.to_vec1::<u8>()?.into_iter().map(|v| v as usize).collect(),
+        DType::I64 => flat
+            .to_vec1::<i64>()?
+            .into_iter()
+            .map(|v| {
+                if v < 0 {
+                    candle::bail!("negative token id {v}")
+                }
+                Ok(v as usize)
+            })
+            .collect::<Result<Vec<_>>>()?,
+        other => candle::bail!("unsupported token id dtype {other:?} for lazy embedding"),
+    };
+    let mut out = vec![0f32; b_sz * seq_len * hidden_dim];
+    for (i, &tid) in token_ids.iter().enumerate() {
+        let dst = &mut out[i * hidden_dim..(i + 1) * hidden_dim];
+        q.dequantize_row_into_f32(tid, dst)?;
+    }
+    Tensor::from_vec(out, (b_sz, seq_len, hidden_dim), x.device())
+}
+
 fn copy_embedding_row_f32(embedding: &Embedding, token_id: usize, dst: &mut [f32]) -> Result<()> {
     let embeddings = embedding.embeddings();
     let (vocab_size, hidden_dim) = embeddings.dims2()?;
@@ -1872,7 +1952,7 @@ impl LayerWeights {
 
 #[derive(Debug, Clone)]
 pub struct ModelWeights {
-    tok_embeddings: Embedding,
+    tok_embeddings: TokEmbeddings,
     layers: Vec<LayerWeights>,
     norm: RmsNorm,
     output: QMatMul,
@@ -1958,7 +2038,10 @@ impl ModelWeights {
         let span = tracing::span!(tracing::Level::TRACE, "model");
         let span_output = tracing::span!(tracing::Level::TRACE, "output");
         Ok(Self {
-            tok_embeddings: Embedding::new(tok_embeddings, ct.hparams.n_embd as usize),
+            tok_embeddings: TokEmbeddings::Eager(Embedding::new(
+                tok_embeddings,
+                ct.hparams.n_embd as usize,
+            )),
             layers,
             norm,
             output: QMatMul::from_qtensor_named(output, "output")?,
@@ -2000,16 +2083,28 @@ impl ModelWeights {
         let (cos, sin) = precomput_freqs_cis(rope_dim, rope_freq_base, device)?;
         let neg_inf = Tensor::new(f32::NEG_INFINITY, device)?;
 
-        let tok_embeddings_q = ct.tensor(reader, "token_embd.weight", device)?;
-        let tok_embeddings = tok_embeddings_q.dequantize(device)?;
+        // Keep the token-embedding table quantized and dequantize one row
+        // per token (or per prompt position) instead of materialising the
+        // full ~1.5 GiB f32 matrix at load time. For tied-embedding models
+        // (no separate `output.weight`) we share a single Arc<QTensor>
+        // between the embedding table and the output projection, so the
+        // 336 MiB of Q6_K weights only live in memory once.
+        let _ = embedding_length;
+        let has_output_weight = ct.tensor_infos.contains_key("output.weight");
+        let tok_embeddings_arc = std::sync::Arc::new(
+            ct.tensor(reader, "token_embd.weight", device)?,
+        );
         let norm = RmsNorm::from_qtensor(
             ct.tensor(reader, "output_norm.weight", device)?,
             rms_norm_eps,
         )?;
-        let output = match ct.tensor(reader, "output.weight", device) {
-            Ok(tensor) => tensor,
-            Err(_) => tok_embeddings_q,
+        let output_qmatmul = if has_output_weight {
+            let output = ct.tensor(reader, "output.weight", device)?;
+            QMatMul::from_qtensor_named(output, "output")?
+        } else {
+            QMatMul::from_arc_named(tok_embeddings_arc.clone(), "output")?
         };
+        let tok_embeddings = TokEmbeddings::Lazy(tok_embeddings_arc);
         let mut layers = Vec::with_capacity(block_count);
         for layer_idx in 0..block_count {
             let prefix = format!("blk.{layer_idx}");
@@ -2094,10 +2189,10 @@ impl ModelWeights {
         let span = tracing::span!(tracing::Level::TRACE, "model");
         let span_output = tracing::span!(tracing::Level::TRACE, "output");
         Ok(Self {
-            tok_embeddings: Embedding::new(tok_embeddings, embedding_length),
+            tok_embeddings,
             layers,
             norm,
-            output: QMatMul::from_qtensor_named(output, "output")?,
+            output: output_qmatmul,
             masks: HashMap::new(),
             cpu_decode: CpuDecodeScratch::default(),
             span,
@@ -2157,10 +2252,10 @@ impl ModelWeights {
         if !cpu_decode_executor_enabled() || index_pos == 0 {
             return Ok(false);
         }
-        if !embedding_cpu_f32_eligible(&self.tok_embeddings) {
+        if !self.tok_embeddings.cpu_decode_eligible() {
             return Ok(false);
         }
-        let (vocab_size, hidden_dim) = self.tok_embeddings.embeddings().dims2()?;
+        let (vocab_size, hidden_dim) = self.tok_embeddings.dims2()?;
         if token_id >= vocab_size {
             return Ok(false);
         }
@@ -2264,7 +2359,7 @@ impl ModelWeights {
         index_pos: usize,
         logits: &mut Vec<f32>,
     ) -> Result<()> {
-        let (_vocab_size, hidden_dim) = self.tok_embeddings.embeddings().dims2()?;
+        let (_vocab_size, hidden_dim) = self.tok_embeddings.dims2()?;
         let vocab_out = self
             .output
             .output_dim()
@@ -2273,7 +2368,8 @@ impl ModelWeights {
         let scratch = &mut self.cpu_decode;
         scratch.ensure_layer_count(self.layers.len());
         scratch.hidden.resize(hidden_dim, 0.0);
-        copy_embedding_row_f32(&self.tok_embeddings, token_id, &mut scratch.hidden)?;
+        self.tok_embeddings
+            .copy_row_f32_into(token_id, &mut scratch.hidden)?;
         scratch.started = true;
 
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
@@ -2610,10 +2706,10 @@ mod tests {
         let embedding_values = (0..vocab_size * hidden_dim)
             .map(|_| rng.random::<f32>() - 0.5)
             .collect::<Vec<_>>();
-        let tok_embeddings = candle_nn::Embedding::new(
+        let tok_embeddings = TokEmbeddings::Eager(candle_nn::Embedding::new(
             Tensor::from_vec(embedding_values, (vocab_size, hidden_dim), device)?,
             hidden_dim,
-        );
+        ));
 
         let mut layers = Vec::with_capacity(layer_count);
         for _ in 0..layer_count {
