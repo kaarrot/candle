@@ -327,6 +327,22 @@ impl RepackedQ4Kx8 {
                         &self.blocks[group_idx * self.k_blocks..(group_idx + 1) * self.k_blocks];
                     unsafe { dot_q4k_q8k_x8(blocks, q8_row, dst) };
                 }
+            } else if let Some(pool) = super::worker_pool::MatVecPool::global() {
+                let blocks_ref: &[BlockQ4Kx8] = &self.blocks;
+                let k_blocks = self.k_blocks;
+                let dst_ptr = super::worker_pool::SyncMutPtr::new(dst.as_mut_ptr());
+                pool.parallel(|wid, total| {
+                    let (start, end) =
+                        super::worker_pool::range_for(wid, total, groups_per_row);
+                    for group_idx in start..end {
+                        let dst_chunk = unsafe {
+                            std::slice::from_raw_parts_mut(dst_ptr.get().add(group_idx * X8), X8)
+                        };
+                        let blocks = &blocks_ref
+                            [group_idx * k_blocks..(group_idx + 1) * k_blocks];
+                        unsafe { dot_q4k_q8k_x8(blocks, q8_row, dst_chunk) };
+                    }
+                });
             } else {
                 dst.par_chunks_mut(X8 * PAR_X8_DECODE_CHUNK_GROUPS)
                     .enumerate()
@@ -604,6 +620,18 @@ impl RepackedQ4KMlp {
             for (group_idx, dst) in dst.chunks_mut(X16).enumerate() {
                 unsafe { self.matmul_group_q8(group_idx, q8, dst) };
             }
+        } else if let Some(pool) = super::worker_pool::MatVecPool::global() {
+            let dst_ptr = super::worker_pool::SyncMutPtr::new(dst.as_mut_ptr());
+            pool.parallel(|wid, total| {
+                let (start, end) =
+                    super::worker_pool::range_for(wid, total, groups_per_row);
+                for group_idx in start..end {
+                    let dst_chunk = unsafe {
+                        std::slice::from_raw_parts_mut(dst_ptr.get().add(group_idx * X16), X16)
+                    };
+                    unsafe { self.matmul_group_q8(group_idx, q8, dst_chunk) };
+                }
+            });
         } else {
             dst.par_chunks_mut(X16 * chunk_groups).enumerate().for_each(
                 |(chunk_idx, dst_chunk)| {
@@ -644,6 +672,28 @@ impl RepackedQ4KMlp {
                     other.matmul_group_q8(group_idx, q8, other_dst);
                 }
             }
+        } else if let Some(pool) = super::worker_pool::MatVecPool::global() {
+            let dst_ptr = super::worker_pool::SyncMutPtr::new(dst.as_mut_ptr());
+            let other_dst_ptr = super::worker_pool::SyncMutPtr::new(other_dst.as_mut_ptr());
+            pool.parallel(|wid, total| {
+                let (start, end) =
+                    super::worker_pool::range_for(wid, total, groups_per_row);
+                for group_idx in start..end {
+                    let dst_chunk = unsafe {
+                        std::slice::from_raw_parts_mut(dst_ptr.get().add(group_idx * X16), X16)
+                    };
+                    let other_dst_chunk = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            other_dst_ptr.get().add(group_idx * X16),
+                            X16,
+                        )
+                    };
+                    unsafe {
+                        self.matmul_group_q8(group_idx, q8, dst_chunk);
+                        other.matmul_group_q8(group_idx, q8, other_dst_chunk);
+                    }
+                }
+            });
         } else {
             let chunk_groups = self.pair_matmul_chunk_groups();
             dst.par_chunks_mut(X16 * chunk_groups)
