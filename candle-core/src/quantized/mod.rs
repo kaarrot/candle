@@ -300,6 +300,12 @@ impl QStorage {
         }
     }
 
+    fn release_blocks(&mut self) {
+        if let QStorage::Cpu(storage) = self {
+            storage.release_blocks();
+        }
+    }
+
     fn data(&self) -> Result<Cow<'_, [u8]>> {
         match self {
             QStorage::Cpu(storage) => {
@@ -480,6 +486,12 @@ pub trait QuantizedType: Send + Sync {
         block_count: usize,
         dst: &mut [f32],
     ) -> Result<()>;
+    /// Release the underlying block storage, freeing the backing allocation.
+    /// After this returns, `dequantize`, `matmul_t`, and `dequantize_blocks_into`
+    /// will see an empty store. Used to drop the original Q-blocks once a
+    /// repacked copy is in place and the original is no longer reachable on
+    /// any dispatch path.
+    fn release_blocks(&mut self);
     fn storage_size_in_bytes(&self) -> usize;
     fn as_ptr(&self) -> *const u8;
     fn block_size(&self) -> usize;
@@ -522,6 +534,11 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         let mut ys = vec![0.0f32; elem_count];
         T::to_float(self.as_slice(), &mut ys);
         Ok(CpuStorage::F32(ys))
+    }
+
+    fn release_blocks(&mut self) {
+        self.clear();
+        self.shrink_to_fit();
     }
 
     fn dequantize_blocks_into(
@@ -634,6 +651,22 @@ impl QTensor {
             {
                 qtensor.repacked_q6k_x8 = q6k_repack::RepackedQ6Kx8::maybe_from_qtensor(&qtensor)?
                     .map(std::sync::Arc::new);
+            }
+            // Drop the original Q-blocks once a repack covers every dispatch
+            // path. forward_f32_slice_into prefers the repacks unconditionally
+            // for Q4K x8 and Q6K x8, and only falls through to self.storage
+            // when no repack matched. So if any of the three repack slots is
+            // populated, the originals are dead weight (~half the model size
+            // for Q4_K-heavy models like Llama 3.2 3B Q4_K_M).
+            //
+            // Opt out with CANDLE_KEEP_QSTORAGE=1, in case a downstream caller
+            // needs full-tensor dequantize() or raw data().
+            if std::env::var_os("CANDLE_KEEP_QSTORAGE").is_none()
+                && (qtensor.repacked_q4k_mlp.is_some()
+                    || qtensor.repacked_q4k_x8.is_some()
+                    || qtensor.repacked_q6k_x8.is_some())
+            {
+                qtensor.storage.release_blocks();
             }
             Ok(qtensor)
         }
