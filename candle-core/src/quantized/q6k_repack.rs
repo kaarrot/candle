@@ -267,6 +267,22 @@ impl RepackedQ6Kx8 {
                         &self.blocks[group_idx * self.k_blocks..(group_idx + 1) * self.k_blocks];
                     unsafe { dot_q6k_q8k_x8_decoded(blocks, q8_row, dst) };
                 }
+            } else if let Some(pool) = super::worker_pool::MatVecPool::global() {
+                let blocks_ref: &[BlockQ6Kx8Decoded] = &self.blocks;
+                let k_blocks = self.k_blocks;
+                let dst_ptr = super::worker_pool::SyncMutPtr::new(dst.as_mut_ptr());
+                pool.parallel(|wid, total| {
+                    let (start, end) =
+                        super::worker_pool::range_for(wid, total, groups_per_row);
+                    for group_idx in start..end {
+                        let dst_chunk = unsafe {
+                            std::slice::from_raw_parts_mut(dst_ptr.get().add(group_idx * X8), X8)
+                        };
+                        let blocks = &blocks_ref
+                            [group_idx * k_blocks..(group_idx + 1) * k_blocks];
+                        unsafe { dot_q6k_q8k_x8_decoded(blocks, q8_row, dst_chunk) };
+                    }
+                });
             } else {
                 dst.par_chunks_mut(X8 * PAR_X8_DECODE_CHUNK_GROUPS)
                     .enumerate()
