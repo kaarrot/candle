@@ -20,12 +20,23 @@ pub enum Sampling {
 pub struct LogitsProcessor {
     rng: rand::rngs::StdRng,
     sampling: Sampling,
+    prs: Vec<f32>,
+    indices: Vec<usize>,
+    topp_indices: Vec<usize>,
+    filtered_prs: Vec<f32>,
 }
 
 impl LogitsProcessor {
     pub fn from_sampling(seed: u64, sampling: Sampling) -> Self {
         let rng = rand::rngs::StdRng::seed_from_u64(seed);
-        Self { rng, sampling }
+        Self {
+            rng,
+            sampling,
+            prs: Vec::new(),
+            indices: Vec::new(),
+            topp_indices: Vec::new(),
+            filtered_prs: Vec::new(),
+        }
     }
 
     pub fn new(seed: u64, temperature: Option<f64>, top_p: Option<f64>) -> Self {
@@ -53,6 +64,128 @@ impl LogitsProcessor {
         let distr = rand::distr::weighted::WeightedIndex::new(prs).map_err(Error::wrap)?;
         let next_token = distr.sample(&mut self.rng) as u32;
         Ok(next_token)
+    }
+
+    fn sample_multinomial_slice(rng: &mut rand::rngs::StdRng, prs: &[f32]) -> Result<u32> {
+        let distr = rand::distr::weighted::WeightedIndex::new(prs).map_err(Error::wrap)?;
+        Ok(distr.sample(rng) as u32)
+    }
+
+    fn sample_argmax_slice(logits: &[f32]) -> Result<u32> {
+        let Some((idx, _)) = logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, lhs), (_, rhs)| lhs.total_cmp(rhs))
+        else {
+            candle::bail!("cannot sample from an empty logits slice")
+        };
+        Ok(idx as u32)
+    }
+
+    fn softmax_prs(logits: &[f32], temperature: f64, prs: &mut Vec<f32>) -> Result<()> {
+        if logits.is_empty() {
+            candle::bail!("cannot sample from an empty logits slice")
+        }
+        let temperature = temperature as f32;
+        if temperature <= 0.0 || !temperature.is_finite() {
+            candle::bail!("invalid sampling temperature {temperature}")
+        }
+
+        prs.resize(logits.len(), 0.0);
+        let inv_temperature = temperature.recip();
+        let max = logits
+            .iter()
+            .map(|v| *v * inv_temperature)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0f32;
+        for (dst, logit) in prs.iter_mut().zip(logits.iter()) {
+            let p = (*logit * inv_temperature - max).exp();
+            *dst = p;
+            sum += p;
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            candle::bail!("invalid softmax probability sum {sum}")
+        }
+        let inv_sum = sum.recip();
+        for p in prs.iter_mut() {
+            *p *= inv_sum;
+        }
+        Ok(())
+    }
+
+    fn refill_indices(indices: &mut Vec<usize>, len: usize) {
+        indices.clear();
+        indices.extend(0..len);
+    }
+
+    fn sample_topp_slice(
+        rng: &mut rand::rngs::StdRng,
+        indices: &mut Vec<usize>,
+        prs: &mut [f32],
+        top_p: f32,
+    ) -> Result<u32> {
+        Self::refill_indices(indices, prs.len());
+
+        // Sort by descending probability.
+        indices.sort_by(|&i, &j| prs[j].total_cmp(&prs[i]));
+
+        // Clamp smaller probabilities to zero.
+        let mut cumsum = 0.;
+        for index in indices {
+            if cumsum >= top_p {
+                prs[*index] = 0.0;
+            } else {
+                cumsum += prs[*index];
+            }
+        }
+        Self::sample_multinomial_slice(rng, prs)
+    }
+
+    fn sample_topk_slice(
+        rng: &mut rand::rngs::StdRng,
+        indices: &mut Vec<usize>,
+        filtered_prs: &mut Vec<f32>,
+        prs: &[f32],
+        top_k: usize,
+    ) -> Result<u32> {
+        if top_k >= prs.len() {
+            return Self::sample_multinomial_slice(rng, prs);
+        }
+        Self::refill_indices(indices, prs.len());
+        let (indices, _, _) =
+            indices.select_nth_unstable_by(top_k, |&i, &j| prs[j].total_cmp(&prs[i]));
+        filtered_prs.clear();
+        filtered_prs.extend(indices.iter().map(|&i| prs[i]));
+        let index = Self::sample_multinomial_slice(rng, filtered_prs)?;
+        Ok(indices[index as usize] as u32)
+    }
+
+    fn sample_topk_topp_slice(
+        rng: &mut rand::rngs::StdRng,
+        indices: &mut Vec<usize>,
+        topp_indices: &mut Vec<usize>,
+        filtered_prs: &mut Vec<f32>,
+        prs: &[f32],
+        top_k: usize,
+        top_p: f32,
+    ) -> Result<u32> {
+        if top_k >= prs.len() {
+            filtered_prs.clear();
+            filtered_prs.extend_from_slice(prs);
+            return Self::sample_topp_slice(rng, topp_indices, filtered_prs, top_p);
+        }
+        Self::refill_indices(indices, prs.len());
+        let (indices, _, _) =
+            indices.select_nth_unstable_by(top_k, |&i, &j| prs[j].total_cmp(&prs[i]));
+        filtered_prs.clear();
+        filtered_prs.extend(indices.iter().map(|&i| prs[i]));
+        let sum_p = filtered_prs.iter().sum::<f32>();
+        let index = if top_p <= 0.0 || top_p >= sum_p {
+            Self::sample_multinomial_slice(rng, filtered_prs)?
+        } else {
+            Self::sample_topp_slice(rng, topp_indices, filtered_prs, top_p)?
+        };
+        Ok(indices[index as usize] as u32)
     }
 
     /// top-p sampling (or "nucleus sampling") samples from the smallest set of tokens that exceed
@@ -113,6 +246,63 @@ impl LogitsProcessor {
 
     pub fn sample(&mut self, logits: &Tensor) -> Result<u32> {
         self.sample_f(logits, |_| {})
+    }
+
+    pub fn sample_f32_slice(&mut self, logits: &[f32]) -> Result<u32> {
+        self.sample_f32_slice_f(logits, |_| {})
+    }
+
+    pub fn sample_f32_slice_f(
+        &mut self,
+        logits: &[f32],
+        f: impl FnOnce(&mut [f32]),
+    ) -> Result<u32> {
+        match &self.sampling {
+            Sampling::ArgMax => Self::sample_argmax_slice(logits),
+            Sampling::GumbelSoftmax { temperature } | Sampling::All { temperature } => {
+                Self::softmax_prs(logits, *temperature, &mut self.prs)?;
+                f(&mut self.prs);
+                Self::sample_multinomial_slice(&mut self.rng, &self.prs)
+            }
+            Sampling::TopP { p, temperature } => {
+                Self::softmax_prs(logits, *temperature, &mut self.prs)?;
+                f(&mut self.prs);
+                if *p <= 0.0 || *p >= 1.0 {
+                    Self::sample_multinomial_slice(&mut self.rng, &self.prs)
+                } else {
+                    Self::sample_topp_slice(
+                        &mut self.rng,
+                        &mut self.topp_indices,
+                        &mut self.prs,
+                        *p as f32,
+                    )
+                }
+            }
+            Sampling::TopK { k, temperature } => {
+                Self::softmax_prs(logits, *temperature, &mut self.prs)?;
+                f(&mut self.prs);
+                Self::sample_topk_slice(
+                    &mut self.rng,
+                    &mut self.indices,
+                    &mut self.filtered_prs,
+                    &self.prs,
+                    *k,
+                )
+            }
+            Sampling::TopKThenTopP { k, p, temperature } => {
+                Self::softmax_prs(logits, *temperature, &mut self.prs)?;
+                f(&mut self.prs);
+                Self::sample_topk_topp_slice(
+                    &mut self.rng,
+                    &mut self.indices,
+                    &mut self.topp_indices,
+                    &mut self.filtered_prs,
+                    &self.prs,
+                    *k,
+                    *p as f32,
+                )
+            }
+        }
     }
 
     pub fn sample_f(&mut self, logits: &Tensor, f: impl FnOnce(&mut [f32])) -> Result<u32> {
