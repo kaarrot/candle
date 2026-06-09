@@ -50,6 +50,12 @@ mod q8k_repack;
 #[cfg(target_feature = "simd128")]
 pub mod simd128;
 pub mod utils;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+mod worker_pool;
 use half::{bf16, f16};
 
 pub use k_quants::GgmlType;
