@@ -1,4 +1,5 @@
 use super::k_quants::{BlockQ4K, BlockQ8K, GgmlType, QK_K};
+use super::q8k_repack::quantize_lhs_f32_into;
 use super::{as_t_slice, GgmlDType, QTensor};
 use crate::{backend::BackendStorage, CpuStorage, DType, Result, Shape, Storage, Tensor};
 use half::f16;
@@ -13,13 +14,19 @@ use core::arch::x86::*;
 use core::arch::x86_64::*;
 
 const X8: usize = 8;
+const X16: usize = 16;
 const K_SCALE_SIZE_X8: usize = 96;
 const Q4K_QS_X8: usize = QK_K * 4;
+const Q4K_MLP_SUBBLOCKS: usize = QK_K / 64;
+const Q4K_MLP_SCALE_BYTES: usize = Q4K_MLP_SUBBLOCKS * 2 * 16;
+const Q4K_MLP_MIN_BYTES: usize = Q4K_MLP_SUBBLOCKS * 16;
 // Keep decode and multi-row cutoffs aligned with the generic 4096-column matvec cutoff.
 // A 256-group decode cutoff regressed generated-token decode on this AVX2 host.
 const MIN_PAR_X8_DECODE_GROUPS: usize = 512;
 const MIN_PAR_X8_GROUPS: usize = 512;
 const PAR_X8_DECODE_CHUNK_GROUPS: usize = 512;
+const MIN_PAR_MLP_DECODE_GROUPS: usize = 256;
+const PAR_MLP_DECODE_CHUNK_GROUPS: usize = 256;
 
 thread_local! {
     static Q8_SCRATCH: RefCell<Vec<BlockQ8K>> = const { RefCell::new(Vec::new()) };
@@ -93,11 +100,34 @@ const _: () = assert!(
 );
 
 #[derive(Clone, Debug)]
+#[repr(C)]
+struct BlockQ4KMlpX8 {
+    d: [f16; X8],
+    dmin: [f16; X8],
+    scales: [u8; Q4K_MLP_SCALE_BYTES],
+    mins: [u8; Q4K_MLP_MIN_BYTES],
+    qs: [u8; Q4K_QS_X8],
+}
+
+const _: () = assert!(
+    std::mem::size_of::<BlockQ4KMlpX8>()
+        == std::mem::size_of::<f16>() * 16 + Q4K_MLP_SCALE_BYTES + Q4K_MLP_MIN_BYTES + Q4K_QS_X8
+);
+
+#[derive(Clone, Debug)]
 pub(super) struct RepackedQ4Kx8 {
     n: usize,
     k: usize,
     k_blocks: usize,
     blocks: Vec<BlockQ4Kx8>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RepackedQ4KMlp {
+    n: usize,
+    k: usize,
+    k_blocks: usize,
+    blocks: Vec<BlockQ4KMlpX8>,
 }
 
 impl RepackedQ4Kx8 {
@@ -186,32 +216,7 @@ impl RepackedQ4Kx8 {
                 let slice =
                     &slice[layout.start_offset()..layout.start_offset() + src_shape.elem_count()];
                 let mut dst = vec![0f32; dst_shape.elem_count()];
-                let profile = profile_enabled() && m == 1;
-                let total_start = profile.then(Instant::now);
-                with_q8_scratch(m * self.k_blocks, |q8| {
-                    let quantize_start = profile.then(Instant::now);
-                    quantize_lhs_f32_into(slice, m, self.k, self.k_blocks, q8);
-                    if let Some(start) = quantize_start {
-                        profile_add(
-                            format!("q8_quantize_f32 m={m} k={} n={}", self.k, self.n),
-                            start.elapsed(),
-                        );
-                    }
-                    let matmul_start = profile.then(Instant::now);
-                    self.matmul_q8(q8, m, &mut dst);
-                    if let Some(start) = matmul_start {
-                        profile_add(
-                            format!("q4k_x8_matmul_f32 m={m} k={} n={}", self.k, self.n),
-                            start.elapsed(),
-                        );
-                    }
-                });
-                if let Some(start) = total_start {
-                    profile_add(
-                        format!("q4k_x8_total_f32 m={m} k={} n={}", self.k, self.n),
-                        start.elapsed(),
-                    );
-                }
+                self.forward_f32_slice_into(slice, m, &mut dst)?;
                 Ok(crate::tensor::from_storage(
                     Storage::Cpu(CpuStorage::F32(dst)),
                     dst_shape,
@@ -260,6 +265,55 @@ impl RepackedQ4Kx8 {
             }
             _ => crate::bail!("Expected f32/f16"),
         }
+    }
+
+    pub(super) fn forward_f32_slice_into(
+        &self,
+        lhs: &[f32],
+        m: usize,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        if lhs.len() != m * self.k {
+            crate::bail!(
+                "input slice length {} incompatible with repacked q4k ({m}, {})",
+                lhs.len(),
+                self.k
+            )
+        }
+        if dst.len() != m * self.n {
+            crate::bail!(
+                "output slice length {} incompatible with repacked q4k ({m}, {})",
+                dst.len(),
+                self.n
+            )
+        }
+        let profile = profile_enabled() && m == 1;
+        let total_start = profile.then(Instant::now);
+        with_q8_scratch(m * self.k_blocks, |q8| {
+            let quantize_start = profile.then(Instant::now);
+            quantize_lhs_f32_into(lhs, m, self.k, self.k_blocks, q8);
+            if let Some(start) = quantize_start {
+                profile_add(
+                    format!("q8_quantize_f32 m={m} k={} n={}", self.k, self.n),
+                    start.elapsed(),
+                );
+            }
+            let matmul_start = profile.then(Instant::now);
+            self.matmul_q8(q8, m, dst);
+            if let Some(start) = matmul_start {
+                profile_add(
+                    format!("q4k_x8_matmul_f32 m={m} k={} n={}", self.k, self.n),
+                    start.elapsed(),
+                );
+            }
+        });
+        if let Some(start) = total_start {
+            profile_add(
+                format!("q4k_x8_total_f32 m={m} k={} n={}", self.k, self.n),
+                start.elapsed(),
+            );
+        }
+        Ok(())
     }
 
     fn matmul_q8(&self, q8: &[BlockQ8K], m: usize, dst: &mut [f32]) {
@@ -317,6 +371,194 @@ impl RepackedQ4Kx8 {
     }
 }
 
+impl RepackedQ4KMlp {
+    pub(super) fn maybe_from_qtensor(qtensor: &QTensor) -> Result<Option<Self>> {
+        if qtensor.dtype() != GgmlDType::Q4K || !qtensor.device().is_cpu() {
+            return Ok(None);
+        }
+
+        // QTensor stores the RHS transposed for QMatMul, so the shape is (n, k).
+        let (n, k) = qtensor.shape().dims2()?;
+        if n % X16 != 0 || k % QK_K != 0 {
+            return Ok(None);
+        }
+
+        let k_blocks = k / QK_K;
+        let data = qtensor.data()?;
+        let src = as_t_slice::<BlockQ4K>(data);
+        if src.len() != n * k_blocks {
+            crate::bail!(
+                "unexpected q4k storage length {}, expected {} for shape {:?}",
+                src.len(),
+                n * k_blocks,
+                qtensor.shape()
+            )
+        }
+
+        let mut blocks = Vec::with_capacity((n / X16) * k_blocks * 2);
+        for row_group in 0..n / X16 {
+            let row_base = row_group * X16 * k_blocks;
+            for half in 0..2 {
+                let half_base = row_base + half * X8 * k_blocks;
+                for k_block in 0..k_blocks {
+                    let input = [
+                        &src[half_base + k_block],
+                        &src[half_base + k_blocks + k_block],
+                        &src[half_base + 2 * k_blocks + k_block],
+                        &src[half_base + 3 * k_blocks + k_block],
+                        &src[half_base + 4 * k_blocks + k_block],
+                        &src[half_base + 5 * k_blocks + k_block],
+                        &src[half_base + 6 * k_blocks + k_block],
+                        &src[half_base + 7 * k_blocks + k_block],
+                    ];
+                    blocks.push(BlockQ4KMlpX8::from_q4k_blocks(input));
+                }
+            }
+        }
+
+        Ok(Some(Self {
+            n,
+            k,
+            k_blocks,
+            blocks,
+        }))
+    }
+
+    pub(super) fn should_use_for_m(&self, m: usize) -> bool {
+        m == 1
+    }
+
+    pub(super) fn should_use_for_shape(&self, shape: &Shape) -> bool {
+        let Some(&last_dim) = shape.dims().last() else {
+            return false;
+        };
+        last_dim == self.k && self.should_use_for_m(shape.elem_count() / self.k)
+    }
+
+    pub(super) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let (storage, layout) = xs.storage_and_layout();
+        if !layout.is_contiguous() {
+            crate::bail!("input tensor is not contiguous {layout:?}")
+        }
+        let src_shape = layout.shape();
+        if src_shape.rank() < 2 {
+            crate::bail!("input tensor has only one dimension {layout:?}")
+        }
+
+        let mut dst_shape = src_shape.dims().to_vec();
+        let last_k = dst_shape.pop().unwrap();
+        if last_k != self.k {
+            crate::bail!(
+                "input tensor {layout:?} incompatible with repacked q4k mlp {:?}",
+                Shape::from((self.n, self.k))
+            )
+        }
+        dst_shape.push(self.n);
+        let dst_shape = Shape::from(dst_shape);
+        let m = dst_shape.elem_count() / self.n;
+
+        let storage = match &*storage {
+            Storage::Cpu(storage) => storage,
+            _ => crate::bail!("Invalid storage"),
+        };
+
+        match storage.dtype() {
+            DType::F32 => {
+                let slice = storage.as_slice::<f32>()?;
+                let slice =
+                    &slice[layout.start_offset()..layout.start_offset() + src_shape.elem_count()];
+                let mut dst = vec![0f32; dst_shape.elem_count()];
+                self.forward_f32_slice_into(slice, m, &mut dst)?;
+                Ok(crate::tensor::from_storage(
+                    Storage::Cpu(CpuStorage::F32(dst)),
+                    dst_shape,
+                    crate::op::BackpropOp::none(),
+                    false,
+                ))
+            }
+            _ => crate::bail!("Expected f32"),
+        }
+    }
+
+    pub(super) fn forward_f32_slice_into(
+        &self,
+        lhs: &[f32],
+        m: usize,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        if !self.should_use_for_m(m) {
+            crate::bail!("repacked q4k mlp only supports decode m=1, got {m}")
+        }
+        if lhs.len() != self.k {
+            crate::bail!(
+                "input slice length {} incompatible with repacked q4k mlp (1, {})",
+                lhs.len(),
+                self.k
+            )
+        }
+        if dst.len() != self.n {
+            crate::bail!(
+                "output slice length {} incompatible with repacked q4k mlp (1, {})",
+                dst.len(),
+                self.n
+            )
+        }
+        let profile = profile_enabled();
+        let total_start = profile.then(Instant::now);
+        with_q8_scratch(self.k_blocks, |q8| {
+            let quantize_start = profile.then(Instant::now);
+            quantize_lhs_f32_into(lhs, 1, self.k, self.k_blocks, q8);
+            if let Some(start) = quantize_start {
+                profile_add(
+                    format!("q8_quantize_f32_mlp m=1 k={} n={}", self.k, self.n),
+                    start.elapsed(),
+                );
+            }
+            let matmul_start = profile.then(Instant::now);
+            self.matmul_q8(q8, dst);
+            if let Some(start) = matmul_start {
+                profile_add(
+                    format!("q4k_mlp_x16_matmul_f32 m=1 k={} n={}", self.k, self.n),
+                    start.elapsed(),
+                );
+            }
+        });
+        if let Some(start) = total_start {
+            profile_add(
+                format!("q4k_mlp_x16_total_f32 m=1 k={} n={}", self.k, self.n),
+                start.elapsed(),
+            );
+        }
+        Ok(())
+    }
+
+    fn matmul_q8(&self, q8: &[BlockQ8K], dst: &mut [f32]) {
+        debug_assert_eq!(q8.len(), self.k_blocks);
+        debug_assert_eq!(dst.len(), self.n);
+
+        let groups_per_row = self.n / X16;
+        if groups_per_row <= MIN_PAR_MLP_DECODE_GROUPS {
+            for (group_idx, dst) in dst.chunks_mut(X16).enumerate() {
+                let block_base = group_idx * self.k_blocks * 2;
+                let blocks = &self.blocks[block_base..block_base + self.k_blocks * 2];
+                unsafe { dot_q4k_q8k_mlp_x16(blocks, q8, dst) };
+            }
+        } else {
+            dst.par_chunks_mut(X16 * PAR_MLP_DECODE_CHUNK_GROUPS)
+                .enumerate()
+                .for_each(|(chunk_idx, dst_chunk)| {
+                    let group_base = chunk_idx * PAR_MLP_DECODE_CHUNK_GROUPS;
+                    for (group_offset, dst) in dst_chunk.chunks_mut(X16).enumerate() {
+                        let group_idx = group_base + group_offset;
+                        let block_base = group_idx * self.k_blocks * 2;
+                        let blocks = &self.blocks[block_base..block_base + self.k_blocks * 2];
+                        unsafe { dot_q4k_q8k_mlp_x16(blocks, q8, dst) };
+                    }
+                });
+        }
+    }
+}
+
 impl BlockQ4Kx8 {
     // Layout is the q4_Kx8 block form used by llama.cpp's x86 repack kernels:
     // eight output rows grouped together, with Q4 nibbles interleaved in 8-byte
@@ -368,6 +610,96 @@ impl BlockQ4Kx8 {
     }
 }
 
+impl BlockQ4KMlpX8 {
+    fn from_q4k_blocks(input: [&BlockQ4K; X8]) -> Self {
+        let mut out = Self {
+            d: [f16::ZERO; X8],
+            dmin: [f16::ZERO; X8],
+            scales: [0u8; Q4K_MLP_SCALE_BYTES],
+            mins: [0u8; Q4K_MLP_MIN_BYTES],
+            qs: [0u8; Q4K_QS_X8],
+        };
+
+        let mut decoded_scales = [[0u8; QK_K / 32]; X8];
+        let mut decoded_mins = [[0u8; QK_K / 32]; X8];
+        for row in 0..X8 {
+            out.d[row] = input[row].d;
+            out.dmin[row] = input[row].dmin;
+            let (scales, mins) = decode_q4k_scales(input[row]);
+            decoded_scales[row] = scales;
+            decoded_mins[row] = mins;
+        }
+
+        let interleave = X8;
+        let end = QK_K * 4 / interleave;
+        for i in 0..end {
+            let src_id = i % X8;
+            let src_offset = (i / X8) * interleave;
+            let dst_offset = i * interleave;
+            out.qs[dst_offset..dst_offset + interleave]
+                .copy_from_slice(&input[src_id].qs[src_offset..src_offset + interleave]);
+        }
+
+        for sb in 0..Q4K_MLP_SUBBLOCKS {
+            let scale_idx0 = sb * 2;
+            let scale_idx1 = scale_idx0 + 1;
+            encode_mlp_scale_vec(
+                &mut out.scales[(scale_idx0 * 16)..(scale_idx0 + 1) * 16],
+                &decoded_scales,
+                scale_idx0,
+            );
+            encode_mlp_scale_vec(
+                &mut out.scales[(scale_idx1 * 16)..(scale_idx1 + 1) * 16],
+                &decoded_scales,
+                scale_idx1,
+            );
+            encode_mlp_min_vec(
+                &mut out.mins[(sb * 16)..(sb + 1) * 16],
+                &decoded_mins,
+                scale_idx0,
+                scale_idx1,
+            );
+        }
+
+        out
+    }
+}
+
+fn decode_q4k_scales(block: &BlockQ4K) -> ([u8; QK_K / 32], [u8; QK_K / 32]) {
+    let mut scales = [0u8; QK_K / 32];
+    let mut mins = [0u8; QK_K / 32];
+    for i in 0..4 {
+        scales[i] = block.scales[i] & 63;
+        mins[i] = block.scales[i + 4] & 63;
+        scales[i + 4] = ((block.scales[i] & 192) >> 2) | (block.scales[i + 8] & 15);
+        mins[i + 4] = ((block.scales[i + 4] & 192) >> 2) | ((block.scales[i + 8] & 240) >> 4);
+    }
+    (scales, mins)
+}
+
+fn encode_mlp_scale_vec(dst: &mut [u8], decoded_scales: &[[u8; QK_K / 32]; X8], scale_idx: usize) {
+    debug_assert_eq!(dst.len(), 16);
+    const ROW_ORDER: [usize; X8] = [0, 4, 1, 5, 2, 6, 3, 7];
+    for (idx, row) in ROW_ORDER.into_iter().enumerate() {
+        let scale = decoded_scales[row][scale_idx];
+        dst[idx * 2] = scale;
+        dst[idx * 2 + 1] = scale;
+    }
+}
+
+fn encode_mlp_min_vec(
+    dst: &mut [u8],
+    decoded_mins: &[[u8; QK_K / 32]; X8],
+    scale_idx0: usize,
+    scale_idx1: usize,
+) {
+    debug_assert_eq!(dst.len(), 16);
+    for row in 0..X8 {
+        dst[row * 2] = decoded_mins[row][scale_idx0];
+        dst[row * 2 + 1] = decoded_mins[row][scale_idx1];
+    }
+}
+
 fn pack_scales_8(dst: &mut [u8], s: &[u8; X8], m: &[u8; X8]) {
     dst[0] = (s[0] & 63) + ((s[4] & 48) << 2);
     dst[1] = (s[1] & 63) + ((s[5] & 48) << 2);
@@ -389,30 +721,6 @@ fn with_q8_scratch<T>(len: usize, f: impl FnOnce(&mut [BlockQ8K]) -> T) -> T {
         scratch.resize(len, BlockQ8K::zeros());
         f(&mut scratch[..])
     })
-}
-
-fn quantize_lhs_f32_into(lhs: &[f32], m: usize, k: usize, k_blocks: usize, q8: &mut [BlockQ8K]) {
-    debug_assert_eq!(lhs.len(), m * k);
-    debug_assert_eq!(q8.len(), m * k_blocks);
-    if m == 1 {
-        unsafe { quantize_row_q8k_f32_avx2(lhs, q8) };
-        return;
-    }
-
-    if m < 4 {
-        for (row_idx, q8_row) in q8.chunks_mut(k_blocks).enumerate() {
-            let lhs_row = &lhs[row_idx * k..(row_idx + 1) * k];
-            BlockQ8K::from_float(lhs_row, q8_row);
-        }
-        return;
-    }
-
-    q8.par_chunks_mut(k_blocks)
-        .enumerate()
-        .for_each(|(row_idx, q8_row)| {
-            let lhs_row = &lhs[row_idx * k..(row_idx + 1) * k];
-            BlockQ8K::from_float(lhs_row, q8_row);
-        });
 }
 
 fn quantize_lhs_f16_into(lhs: &[f16], m: usize, k: usize, k_blocks: usize, q8: &mut [BlockQ8K]) {
@@ -445,92 +753,265 @@ fn quantize_lhs_f16_row_into(lhs: &[f16], q8: &mut [BlockQ8K]) {
     }
 }
 
-unsafe fn quantize_row_q8k_f32_avx2(lhs: &[f32], q8: &mut [BlockQ8K]) {
-    debug_assert_eq!(lhs.len(), q8.len() * QK_K);
-    for (lhs_block, q8_block) in lhs.chunks_exact(QK_K).zip(q8.iter_mut()) {
-        quantize_block_q8k_f32_avx2(lhs_block, q8_block);
-    }
-}
+unsafe fn dot_q4k_q8k_mlp_x16(blocks: &[BlockQ4KMlpX8], q8: &[BlockQ8K], dst: &mut [f32]) {
+    debug_assert_eq!(blocks.len(), q8.len() * 2);
+    debug_assert_eq!(dst.len(), X16);
 
-unsafe fn quantize_block_q8k_f32_avx2(xs: &[f32], y: &mut BlockQ8K) {
-    debug_assert_eq!(xs.len(), QK_K);
+    let (blocks0, blocks1) = blocks.split_at(q8.len());
+    let m4b = _mm256_set1_epi8(0x0f);
 
-    let sign_mask = _mm256_set1_ps(-0.0);
-    let mut max_abs_v = _mm256_setzero_ps();
-    for i in (0..QK_K).step_by(8) {
-        let v = _mm256_loadu_ps(xs.as_ptr().add(i));
-        let abs = _mm256_andnot_ps(sign_mask, v);
-        max_abs_v = _mm256_max_ps(max_abs_v, abs);
-    }
+    let mut acc_row0 = _mm256_setzero_ps();
+    let mut acc_min0 = _mm256_setzero_ps();
+    let mut acc_row1 = _mm256_setzero_ps();
+    let mut acc_min1 = _mm256_setzero_ps();
 
-    let mut max_abs_lanes = [0f32; 8];
-    _mm256_storeu_ps(max_abs_lanes.as_mut_ptr(), max_abs_v);
-    let amax = max_abs_lanes.into_iter().fold(0f32, f32::max);
-    if amax == 0f32 {
-        y.d = 0f32;
-        y.qs.fill(0);
-        y.bsums.fill(0);
-        return;
-    }
+    for ((b0, b1), a) in blocks0.iter().zip(blocks1.iter()).zip(q8.iter()) {
+        let row_scale_f32 = _mm256_set1_ps(a.d);
+        let col_scale0 = load_f16x8_rearranged(&b0.d);
+        let col_dmin0 = load_f16x8(&b0.dmin);
+        let col_scale1 = load_f16x8_rearranged(&b1.d);
+        let col_dmin1 = load_f16x8(&b1.dmin);
 
-    let mut max = 0f32;
-    for &x in xs {
-        if x.abs() == amax {
-            max = x;
-            break;
+        let mut iacc_b0 = _mm256_setzero_si256();
+        let mut iacc_min_b0 = _mm256_setzero_si256();
+        let mut iacc_b1 = _mm256_setzero_si256();
+        let mut iacc_min_b1 = _mm256_setzero_si256();
+
+        let mut q8s = q8_sums_start(a);
+        for sb in 0..Q4K_MLP_SUBBLOCKS {
+            let (lhs_vec_00, lhs_vec_01, lhs_vec_10, lhs_vec_11) = load_q8_lhs_vectors(a, sb);
+            let q8s_sb = _mm256_shuffle_epi32::<0>(q8s);
+
+            q4k_mlp_accumulate_sb(
+                b0,
+                sb,
+                lhs_vec_00,
+                lhs_vec_01,
+                lhs_vec_10,
+                lhs_vec_11,
+                q8s_sb,
+                m4b,
+                &mut iacc_b0,
+                &mut iacc_min_b0,
+            );
+            q4k_mlp_accumulate_sb(
+                b1,
+                sb,
+                lhs_vec_00,
+                lhs_vec_01,
+                lhs_vec_10,
+                lhs_vec_11,
+                q8s_sb,
+                m4b,
+                &mut iacc_b1,
+                &mut iacc_min_b1,
+            );
+
+            q8s = _mm256_bsrli_epi128::<4>(q8s);
         }
+
+        acc_row0 = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(iacc_b0),
+            _mm256_mul_ps(col_scale0, row_scale_f32),
+            acc_row0,
+        );
+        acc_min0 = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(iacc_min_b0),
+            _mm256_mul_ps(col_dmin0, row_scale_f32),
+            acc_min0,
+        );
+        acc_row1 = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(iacc_b1),
+            _mm256_mul_ps(col_scale1, row_scale_f32),
+            acc_row1,
+        );
+        acc_min1 = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(iacc_min_b1),
+            _mm256_mul_ps(col_dmin1, row_scale_f32),
+            acc_min1,
+        );
     }
 
-    let iscale = -128f32 / max;
-    let scale = _mm256_set1_ps(iscale);
-    for j in 0..QK_K / 16 {
-        let offset = j * 16;
-        let v0 = _mm256_loadu_ps(xs.as_ptr().add(offset));
-        let v1 = _mm256_loadu_ps(xs.as_ptr().add(offset + 8));
-        let q0 = quantize_f32x8_to_i32(v0, scale);
-        let q1 = quantize_f32x8_to_i32(v1, scale);
-        let packed = pack_i32x8_pair_to_i8x16(q0, q1);
-        _mm_storeu_si128(y.qs.as_mut_ptr().add(offset) as *mut __m128i, packed);
-        y.bsums[j] = hsum_i8x16(packed);
-    }
-    y.d = 1.0 / iscale;
+    store_q4k_mlp_x8(acc_row0, acc_min0, &mut dst[..X8]);
+    store_q4k_mlp_x8(acc_row1, acc_min1, &mut dst[X8..]);
 }
 
 #[inline(always)]
-unsafe fn quantize_f32x8_to_i32(v: __m256, scale: __m256) -> __m256i {
-    let sign_mask = _mm256_set1_ps(-0.0);
-    let half = _mm256_set1_ps(0.5);
-    let min_q = _mm256_set1_ps(-128.0);
-    let max_q = _mm256_set1_ps(127.0);
-    let scaled = _mm256_mul_ps(v, scale);
-    let rounded_abs = _mm256_floor_ps(_mm256_add_ps(_mm256_andnot_ps(sign_mask, scaled), half));
-    let rounded = _mm256_or_ps(_mm256_and_ps(sign_mask, scaled), rounded_abs);
-    let rounded = _mm256_min_ps(_mm256_max_ps(rounded, min_q), max_q);
-    _mm256_cvttps_epi32(rounded)
+unsafe fn q8_sums_start(a: &BlockQ8K) -> __m256i {
+    let q8sums = _mm256_loadu_si256(a.bsums.as_ptr() as *const __m256i);
+    let q8s = _mm256_castsi128_si256(_mm_hadd_epi16(
+        _mm256_castsi256_si128(q8sums),
+        _mm256_extracti128_si256::<1>(q8sums),
+    ));
+    _mm256_permute2f128_si256::<0>(q8s, q8s)
 }
 
 #[inline(always)]
-unsafe fn pack_i32x8_pair_to_i8x16(a: __m256i, b: __m256i) -> __m128i {
-    let a_lo = _mm256_castsi256_si128(a);
-    let a_hi = _mm256_extracti128_si256::<1>(a);
-    let b_lo = _mm256_castsi256_si128(b);
-    let b_hi = _mm256_extracti128_si256::<1>(b);
-    let a_i16 = _mm_packs_epi32(a_lo, a_hi);
-    let b_i16 = _mm_packs_epi32(b_lo, b_hi);
-    _mm_packs_epi16(a_i16, b_i16)
+unsafe fn load_q8_lhs_vectors(a: &BlockQ8K, sb: usize) -> (__m256i, __m256i, __m256i, __m256i) {
+    let q8_ptr = a.qs.as_ptr().add(sb * 64);
+    let mut lhs_vec_00 = _mm256_castsi128_si256(_mm_loadu_si128(q8_ptr as *const __m128i));
+    let mut lhs_vec_01 = _mm256_castsi128_si256(_mm_loadu_si128(q8_ptr.add(16) as *const __m128i));
+    let mut lhs_vec_10 = _mm256_castsi128_si256(_mm_loadu_si128(q8_ptr.add(32) as *const __m128i));
+    let mut lhs_vec_11 = _mm256_castsi128_si256(_mm_loadu_si128(q8_ptr.add(48) as *const __m128i));
+
+    lhs_vec_00 = _mm256_permute2f128_si256::<0>(lhs_vec_00, lhs_vec_00);
+    lhs_vec_01 = _mm256_permute2f128_si256::<0>(lhs_vec_01, lhs_vec_01);
+    lhs_vec_10 = _mm256_permute2f128_si256::<0>(lhs_vec_10, lhs_vec_10);
+    lhs_vec_11 = _mm256_permute2f128_si256::<0>(lhs_vec_11, lhs_vec_11);
+    (lhs_vec_00, lhs_vec_01, lhs_vec_10, lhs_vec_11)
 }
 
 #[inline(always)]
-unsafe fn hsum_i8x16(values: __m128i) -> i16 {
-    let values = _mm256_cvtepi8_epi16(values);
-    let pair_sums = _mm256_madd_epi16(values, _mm256_set1_epi16(1));
-    let sum_128 = _mm_add_epi32(
-        _mm256_castsi256_si128(pair_sums),
-        _mm256_extracti128_si256::<1>(pair_sums),
+unsafe fn q4k_mlp_accumulate_sb(
+    b: &BlockQ4KMlpX8,
+    sb: usize,
+    lhs_vec_00: __m256i,
+    lhs_vec_01: __m256i,
+    lhs_vec_10: __m256i,
+    lhs_vec_11: __m256i,
+    q8s_sb: __m256i,
+    m4b: __m256i,
+    iacc_b: &mut __m256i,
+    iacc_min_b: &mut __m256i,
+) {
+    let qs = b.qs.as_ptr().add(sb * 256);
+    let rhs_raw_vec_0123_0 = _mm256_loadu_si256(qs as *const __m256i);
+    let rhs_raw_vec_4567_0 = _mm256_loadu_si256(qs.add(32) as *const __m256i);
+    let rhs_raw_vec_0123_1 = _mm256_loadu_si256(qs.add(64) as *const __m256i);
+    let rhs_raw_vec_4567_1 = _mm256_loadu_si256(qs.add(96) as *const __m256i);
+    let rhs_raw_vec_0123_2 = _mm256_loadu_si256(qs.add(128) as *const __m256i);
+    let rhs_raw_vec_4567_2 = _mm256_loadu_si256(qs.add(160) as *const __m256i);
+    let rhs_raw_vec_0123_3 = _mm256_loadu_si256(qs.add(192) as *const __m256i);
+    let rhs_raw_vec_4567_3 = _mm256_loadu_si256(qs.add(224) as *const __m256i);
+
+    let rhs_vec_0123_00 = _mm256_and_si256(rhs_raw_vec_0123_0, m4b);
+    let rhs_vec_4567_00 = _mm256_and_si256(rhs_raw_vec_4567_0, m4b);
+    let rhs_vec_0123_01 = _mm256_and_si256(rhs_raw_vec_0123_1, m4b);
+    let rhs_vec_4567_01 = _mm256_and_si256(rhs_raw_vec_4567_1, m4b);
+    let rhs_vec_0123_02 = _mm256_and_si256(rhs_raw_vec_0123_2, m4b);
+    let rhs_vec_4567_02 = _mm256_and_si256(rhs_raw_vec_4567_2, m4b);
+    let rhs_vec_0123_03 = _mm256_and_si256(rhs_raw_vec_0123_3, m4b);
+    let rhs_vec_4567_03 = _mm256_and_si256(rhs_raw_vec_4567_3, m4b);
+
+    let rhs_vec_0123_10 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_0123_0), m4b);
+    let rhs_vec_4567_10 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_4567_0), m4b);
+    let rhs_vec_0123_11 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_0123_1), m4b);
+    let rhs_vec_4567_11 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_4567_1), m4b);
+    let rhs_vec_0123_12 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_0123_2), m4b);
+    let rhs_vec_4567_12 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_4567_2), m4b);
+    let rhs_vec_0123_13 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_0123_3), m4b);
+    let rhs_vec_4567_13 = _mm256_and_si256(_mm256_srli_epi16::<4>(rhs_raw_vec_4567_3), m4b);
+
+    let scales_0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
+        b.scales.as_ptr().add(sb * 32) as *const __m128i
+    ));
+    let scales_1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
+        b.scales.as_ptr().add(sb * 32 + 16) as *const __m128i
+    ));
+    let mins_01 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
+        b.mins.as_ptr().add(sb * 16) as *const __m128i
+    ));
+
+    let mut iacc_0 = _mm256_setzero_si256();
+    let mut iacc_1 = _mm256_setzero_si256();
+
+    iacc_0 = maddubs_acc(
+        iacc_0,
+        blend_0_4(rhs_vec_0123_00, rhs_vec_4567_00),
+        _mm256_shuffle_epi32::<0>(lhs_vec_00),
     );
-    let sum_128 = _mm_hadd_epi32(sum_128, sum_128);
-    let sum_128 = _mm_hadd_epi32(sum_128, sum_128);
-    _mm_cvtsi128_si32(sum_128) as i16
+    iacc_0 = maddubs_acc(
+        iacc_0,
+        blend_4_0(rhs_vec_0123_00, rhs_vec_4567_00),
+        _mm256_shuffle_epi32::<85>(lhs_vec_00),
+    );
+    iacc_0 = maddubs_acc(
+        iacc_0,
+        blend_0_4(rhs_vec_0123_01, rhs_vec_4567_01),
+        _mm256_shuffle_epi32::<170>(lhs_vec_00),
+    );
+    iacc_0 = maddubs_acc(
+        iacc_0,
+        blend_4_0(rhs_vec_0123_01, rhs_vec_4567_01),
+        _mm256_shuffle_epi32::<255>(lhs_vec_00),
+    );
+    iacc_0 = maddubs_acc(
+        iacc_0,
+        blend_0_4(rhs_vec_0123_02, rhs_vec_4567_02),
+        _mm256_shuffle_epi32::<0>(lhs_vec_01),
+    );
+    iacc_0 = maddubs_acc(
+        iacc_0,
+        blend_4_0(rhs_vec_0123_02, rhs_vec_4567_02),
+        _mm256_shuffle_epi32::<85>(lhs_vec_01),
+    );
+    iacc_0 = maddubs_acc(
+        iacc_0,
+        blend_0_4(rhs_vec_0123_03, rhs_vec_4567_03),
+        _mm256_shuffle_epi32::<170>(lhs_vec_01),
+    );
+    iacc_0 = maddubs_acc(
+        iacc_0,
+        blend_4_0(rhs_vec_0123_03, rhs_vec_4567_03),
+        _mm256_shuffle_epi32::<255>(lhs_vec_01),
+    );
+    iacc_0 = _mm256_madd_epi16(iacc_0, scales_0);
+
+    iacc_1 = maddubs_acc(
+        iacc_1,
+        blend_0_4(rhs_vec_0123_10, rhs_vec_4567_10),
+        _mm256_shuffle_epi32::<0>(lhs_vec_10),
+    );
+    iacc_1 = maddubs_acc(
+        iacc_1,
+        blend_4_0(rhs_vec_0123_10, rhs_vec_4567_10),
+        _mm256_shuffle_epi32::<85>(lhs_vec_10),
+    );
+    iacc_1 = maddubs_acc(
+        iacc_1,
+        blend_0_4(rhs_vec_0123_11, rhs_vec_4567_11),
+        _mm256_shuffle_epi32::<170>(lhs_vec_10),
+    );
+    iacc_1 = maddubs_acc(
+        iacc_1,
+        blend_4_0(rhs_vec_0123_11, rhs_vec_4567_11),
+        _mm256_shuffle_epi32::<255>(lhs_vec_10),
+    );
+    iacc_1 = maddubs_acc(
+        iacc_1,
+        blend_0_4(rhs_vec_0123_12, rhs_vec_4567_12),
+        _mm256_shuffle_epi32::<0>(lhs_vec_11),
+    );
+    iacc_1 = maddubs_acc(
+        iacc_1,
+        blend_4_0(rhs_vec_0123_12, rhs_vec_4567_12),
+        _mm256_shuffle_epi32::<85>(lhs_vec_11),
+    );
+    iacc_1 = maddubs_acc(
+        iacc_1,
+        blend_0_4(rhs_vec_0123_13, rhs_vec_4567_13),
+        _mm256_shuffle_epi32::<170>(lhs_vec_11),
+    );
+    iacc_1 = maddubs_acc(
+        iacc_1,
+        blend_4_0(rhs_vec_0123_13, rhs_vec_4567_13),
+        _mm256_shuffle_epi32::<255>(lhs_vec_11),
+    );
+    iacc_1 = _mm256_madd_epi16(iacc_1, scales_1);
+
+    let iacc_sb = _mm256_add_epi32(iacc_0, iacc_1);
+    let iacc_min_sb = _mm256_madd_epi16(q8s_sb, mins_01);
+
+    *iacc_b = _mm256_add_epi32(*iacc_b, iacc_sb);
+    *iacc_min_b = _mm256_add_epi32(*iacc_min_b, iacc_min_sb);
+}
+
+#[inline(always)]
+unsafe fn store_q4k_mlp_x8(acc_row: __m256, acc_min: __m256, dst: &mut [f32]) {
+    debug_assert_eq!(dst.len(), X8);
+    let final_permute_mask = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
+    let acc_row = _mm256_permutevar8x32_ps(acc_row, final_permute_mask);
+    _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_sub_ps(acc_row, acc_min));
 }
 
 unsafe fn dot_q4k_q8k_x8(blocks: &[BlockQ4Kx8], q8: &[BlockQ8K], dst: &mut [f32]) {
