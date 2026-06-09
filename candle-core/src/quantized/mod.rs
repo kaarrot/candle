@@ -690,6 +690,88 @@ impl QTensor {
             }
         }
     }
+
+    #[doc(hidden)]
+    pub fn is_f32_slice_eligible(&self) -> bool {
+        matches!(&self.storage, QStorage::Cpu(_)) && self.shape.rank() == 2
+    }
+
+    #[doc(hidden)]
+    pub fn forward_f32_into(&self, xs: &Tensor, dst: &mut [f32]) -> Result<Shape> {
+        let (storage, layout) = xs.storage_and_layout();
+        if !layout.is_contiguous() {
+            crate::bail!("input tensor is not contiguous {layout:?}")
+        }
+        let src_shape = layout.shape();
+        if src_shape.rank() < 2 {
+            crate::bail!("input tensor has only one dimension {layout:?}")
+        }
+
+        let mut dst_shape = src_shape.dims().to_vec();
+        let last_k = dst_shape.pop().unwrap();
+        let (n, k) = self.shape.dims2()?;
+        if last_k != k {
+            crate::bail!("input tensor {layout:?} incompatible with {:?}", self.shape)
+        }
+        dst_shape.push(n);
+        let dst_shape = Shape::from(dst_shape);
+        if dst.len() != dst_shape.elem_count() {
+            crate::bail!(
+                "output slice length {} incompatible with destination shape {dst_shape:?}",
+                dst.len()
+            )
+        }
+
+        let storage = match &*storage {
+            Storage::Cpu(storage) => storage,
+            _ => crate::bail!("forward_f32_into expects a CPU input tensor"),
+        };
+        if storage.dtype() != DType::F32 {
+            crate::bail!("forward_f32_into expects an f32 input tensor")
+        }
+        let slice = storage.as_slice::<f32>()?;
+        let slice = &slice[layout.start_offset()..layout.start_offset() + src_shape.elem_count()];
+        self.forward_f32_slice_into(slice, dst_shape.elem_count() / n, k, dst)?;
+        Ok(dst_shape)
+    }
+
+    #[doc(hidden)]
+    pub fn forward_f32_slice_into(
+        &self,
+        lhs: &[f32],
+        m: usize,
+        k: usize,
+        dst: &mut [f32],
+    ) -> Result<usize> {
+        let (n, weight_k) = self.shape.dims2()?;
+        if k != weight_k {
+            crate::bail!(
+                "input dim {k} incompatible with quantized weight {:?}",
+                self.shape
+            )
+        }
+        if lhs.len() != m * k {
+            crate::bail!(
+                "input slice length {} incompatible with ({m}, {k})",
+                lhs.len()
+            )
+        }
+        if dst.len() != m * n {
+            crate::bail!(
+                "output slice length {} incompatible with ({m}, {n})",
+                dst.len()
+            )
+        }
+
+        let self_storage = match &self.storage {
+            QStorage::Cpu(storage) => storage,
+            QStorage::Metal(_) | QStorage::Cuda(_) => {
+                crate::bail!("forward_f32_slice_into expects CPU quantized storage")
+            }
+        };
+        self_storage.matmul_t((m, k, n), lhs, dst)?;
+        Ok(n)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -767,6 +849,40 @@ impl QMatMul {
             Self::QTensor(t) => t.indexed_moe_forward(x, ids),
             _ => {
                 panic!("Not implemented!")
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn is_f32_slice_eligible(&self) -> bool {
+        match self {
+            Self::QTensor(t) => t.is_f32_slice_eligible(),
+            Self::Tensor(_) | Self::TensorF16(_) => false,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn forward_f32_into(&self, xs: &Tensor, dst: &mut [f32]) -> Result<Shape> {
+        match self {
+            Self::QTensor(t) => t.forward_f32_into(xs, dst),
+            Self::Tensor(_) | Self::TensorF16(_) => {
+                crate::bail!("forward_f32_into only supports quantized CPU weights")
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn forward_f32_slice_into(
+        &self,
+        lhs: &[f32],
+        m: usize,
+        k: usize,
+        dst: &mut [f32],
+    ) -> Result<usize> {
+        match self {
+            Self::QTensor(t) => t.forward_f32_slice_into(lhs, m, k, dst),
+            Self::Tensor(_) | Self::TensorF16(_) => {
+                crate::bail!("forward_f32_slice_into only supports quantized CPU weights")
             }
         }
     }
