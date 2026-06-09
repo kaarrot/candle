@@ -16,7 +16,7 @@
 //! ![](https://raw.githubusercontent.com/huggingface/candle/main/candle-examples/examples/quantized/assets/aoc.gif)
 //!
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -26,6 +26,12 @@ use candle::quantized::{ggml_file, gguf_file};
 use candle::quantized::{GgmlDType, QTensor};
 use candle::{CpuStorage, DType, Device, IndexOp, Result, Storage, Tensor};
 use candle_nn::{Embedding, Module};
+use half::f16;
+
+#[cfg(target_arch = "x86")]
+use core::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::*;
 
 pub const MAX_SEQ_LEN: usize = 4096;
 const KV_CACHE_MIN_CAPACITY: usize = 128;
@@ -63,6 +69,34 @@ impl QMatMul {
             &self.weight_shape,
             xs.dims(),
             || self.inner.forward(xs),
+        )
+    }
+
+    fn input_dim(&self) -> Option<usize> {
+        self.weight_shape.get(1).copied()
+    }
+
+    fn output_dim(&self) -> Option<usize> {
+        self.weight_shape.first().copied()
+    }
+
+    fn is_f32_slice_eligible(&self) -> bool {
+        self.inner.is_f32_slice_eligible()
+    }
+
+    fn forward_f32_slice_into(
+        &self,
+        lhs: &[f32],
+        m: usize,
+        k: usize,
+        dst: &mut [f32],
+    ) -> Result<usize> {
+        decode_profile::record_qmatmul(
+            self.profile_name,
+            self.dtype,
+            &self.weight_shape,
+            &[m, k],
+            || self.inner.forward_f32_slice_into(lhs, m, k, dst),
         )
     }
 }
@@ -192,6 +226,49 @@ pub fn dump_decode_profile() {
     decode_profile::dump();
 }
 
+mod decode_fastpath {
+    use super::*;
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub struct Guard {
+        prev: bool,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|active| active.set(self.prev));
+        }
+    }
+
+    fn enabled() -> bool {
+        *ENABLED.get_or_init(
+            || match std::env::var("CANDLE_ENABLE_LLAMA_DECODE_FASTPATH") {
+                Ok(value) => !value.is_empty() && value != "0",
+                Err(_) => false,
+            },
+        )
+    }
+
+    pub fn enter(active: bool) -> Guard {
+        let next = enabled() && active;
+        let prev = ACTIVE.with(|active| {
+            let prev = active.get();
+            active.set(next);
+            prev
+        });
+        Guard { prev }
+    }
+
+    pub fn active() -> bool {
+        enabled() && ACTIVE.with(|active| active.get())
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Mlp {
     feed_forward_w1: QMatMul,
@@ -199,12 +276,112 @@ struct Mlp {
     feed_forward_w3: QMatMul,
 }
 
+#[derive(Default)]
+struct DecodeMlpScratch {
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    hidden: Vec<f32>,
+    down: Vec<f32>,
+}
+
+thread_local! {
+    static DECODE_MLP_SCRATCH: RefCell<DecodeMlpScratch> = RefCell::new(DecodeMlpScratch::default());
+}
+
 impl Module for Mlp {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        if decode_fastpath::active() {
+            if let Ok(Some(ys)) = self.forward_decode_fastpath(xs) {
+                return Ok(ys);
+            }
+        }
         let w1 = self.feed_forward_w1.forward(xs)?;
         let w3 = self.feed_forward_w3.forward(xs)?;
         let hidden = decode_profile::record("mlp_silu_mul", || candle_nn::ops::silu(&w1)? * w3)?;
         self.feed_forward_w2.forward(&hidden)
+    }
+}
+
+impl Mlp {
+    fn forward_decode_fastpath(&self, xs: &Tensor) -> Result<Option<Tensor>> {
+        if !xs.device().is_cpu() || xs.dtype() != DType::F32 {
+            return Ok(None);
+        }
+        let (b_sz, seq_len, hidden_dim) = xs.dims3()?;
+        if b_sz != 1 || seq_len != 1 {
+            return Ok(None);
+        }
+        if self.feed_forward_w1.input_dim() != Some(hidden_dim)
+            || self.feed_forward_w3.input_dim() != Some(hidden_dim)
+        {
+            return Ok(None);
+        }
+        let gate_dim = match self.feed_forward_w1.output_dim() {
+            Some(dim) => dim,
+            None => return Ok(None),
+        };
+        if self.feed_forward_w3.output_dim() != Some(gate_dim)
+            || self.feed_forward_w2.input_dim() != Some(gate_dim)
+        {
+            return Ok(None);
+        }
+        let out_dim = match self.feed_forward_w2.output_dim() {
+            Some(dim) => dim,
+            None => return Ok(None),
+        };
+
+        let (storage, layout) = xs.storage_and_layout();
+        let input = match &*storage {
+            Storage::Cpu(CpuStorage::F32(data)) => data.as_slice(),
+            _ => return Ok(None),
+        };
+        let Some((start, end)) = layout.contiguous_offsets() else {
+            return Ok(None);
+        };
+        let input = &input[start..end];
+        if input.len() != hidden_dim {
+            return Ok(None);
+        }
+
+        let output = DECODE_MLP_SCRATCH.with(|scratch| -> Result<Option<Vec<f32>>> {
+            let mut scratch = scratch.borrow_mut();
+            scratch.gate.resize(gate_dim, 0.0);
+            scratch.up.resize(gate_dim, 0.0);
+            scratch.hidden.resize(gate_dim, 0.0);
+            scratch.down.resize(out_dim, 0.0);
+
+            self.feed_forward_w1
+                .forward_f32_slice_into(input, 1, hidden_dim, &mut scratch.gate)?;
+            self.feed_forward_w3
+                .forward_f32_slice_into(input, 1, hidden_dim, &mut scratch.up)?;
+
+            decode_profile::record("mlp_fastpath_silu_mul", || {
+                for idx in 0..gate_dim {
+                    let gate = scratch.gate[idx];
+                    scratch.hidden[idx] = (gate / (1.0 + (-gate).exp())) * scratch.up[idx];
+                }
+                Ok(())
+            })?;
+
+            let DecodeMlpScratch { hidden, down, .. } = &mut *scratch;
+            self.feed_forward_w2.forward_f32_slice_into(
+                hidden.as_slice(),
+                1,
+                gate_dim,
+                down.as_mut_slice(),
+            )?;
+            Ok(Some(std::mem::take(&mut scratch.down)))
+        })?;
+
+        let Some(output) = output else {
+            return Ok(None);
+        };
+        Ok(Some(Tensor::from_storage(
+            Storage::Cpu(CpuStorage::F32(output)),
+            (b_sz, seq_len, out_dim),
+            candle::op::BackpropOp::none(),
+            false,
+        )))
     }
 }
 
@@ -357,6 +534,180 @@ struct LayerWeights {
     span_mlp: tracing::Span,
 }
 
+#[derive(Debug, Clone)]
+struct CpuDecodeLayerKvCache {
+    k: Vec<f16>,
+    v: Vec<f16>,
+    len: usize,
+    capacity: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    initialized: bool,
+}
+
+impl Default for CpuDecodeLayerKvCache {
+    fn default() -> Self {
+        Self {
+            k: Vec::new(),
+            v: Vec::new(),
+            len: 0,
+            capacity: 0,
+            n_kv_head: 0,
+            head_dim: 0,
+            initialized: false,
+        }
+    }
+}
+
+impl CpuDecodeLayerKvCache {
+    fn reset(&mut self) {
+        self.len = 0;
+        self.initialized = false;
+    }
+
+    fn ensure_shape(&mut self, n_kv_head: usize, head_dim: usize) {
+        if self.n_kv_head != n_kv_head || self.head_dim != head_dim {
+            self.k.clear();
+            self.v.clear();
+            self.len = 0;
+            self.capacity = 0;
+            self.n_kv_head = n_kv_head;
+            self.head_dim = head_dim;
+            self.initialized = false;
+        }
+    }
+
+    fn ensure_capacity(&mut self, required_len: usize) {
+        if required_len <= self.capacity {
+            return;
+        }
+        let new_capacity = next_kv_cache_capacity(self.capacity, required_len);
+        let elem_count = new_capacity * self.n_kv_head * self.head_dim;
+        self.k.resize(elem_count, f16::ZERO);
+        self.v.resize(elem_count, f16::ZERO);
+        self.capacity = new_capacity;
+    }
+
+    fn init_from_tensor_cache(
+        &mut self,
+        tensor_cache: &KvCache,
+        len: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        self.ensure_shape(n_kv_head, head_dim);
+        if tensor_cache.len < len {
+            candle::bail!(
+                "cannot initialize CPU decode KV cache: tensor cache length {} is shorter than requested prefix {len}",
+                tensor_cache.len
+            )
+        }
+        self.ensure_capacity(len);
+        copy_tensor_cache_to_cpu_f16(
+            &tensor_cache.k,
+            &mut self.k,
+            len,
+            n_kv_head,
+            head_dim,
+            self.capacity,
+        )?;
+        copy_tensor_cache_to_cpu_f16(
+            &tensor_cache.v,
+            &mut self.v,
+            len,
+            n_kv_head,
+            head_dim,
+            self.capacity,
+        )?;
+        self.len = len;
+        self.initialized = true;
+        Ok(())
+    }
+
+    fn prepare_for_append(
+        &mut self,
+        tensor_cache: Option<&KvCache>,
+        index_pos: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        self.ensure_shape(n_kv_head, head_dim);
+        if !self.initialized {
+            let Some(tensor_cache) = tensor_cache else {
+                candle::bail!(
+                    "cannot initialize CPU decode KV cache at position {index_pos}: tensor cache is empty"
+                )
+            };
+            self.init_from_tensor_cache(tensor_cache, index_pos, n_kv_head, head_dim)?;
+        } else if index_pos > self.len {
+            candle::bail!(
+                "cannot continue CPU decode KV cache at position {index_pos}: cache length is {}",
+                self.len
+            )
+        } else {
+            self.len = index_pos;
+        }
+        self.ensure_capacity(index_pos + 1);
+        Ok(())
+    }
+
+    fn append_f32(&mut self, k: &[f32], v: &[f32], index_pos: usize) -> Result<()> {
+        let kv_dim = self.n_kv_head * self.head_dim;
+        if k.len() != kv_dim || v.len() != kv_dim {
+            candle::bail!(
+                "CPU decode KV append shape mismatch, got k={}, v={}, expected {kv_dim}",
+                k.len(),
+                v.len()
+            )
+        }
+        if index_pos != self.len {
+            candle::bail!(
+                "CPU decode KV append expected position {}, got {index_pos}",
+                self.len
+            )
+        }
+        let dst_base = index_pos * kv_dim;
+        for idx in 0..kv_dim {
+            self.k[dst_base + idx] = f16::from_f32(k[idx]);
+            self.v[dst_base + idx] = f16::from_f32(v[idx]);
+        }
+        self.len = index_pos + 1;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CpuDecodeScratch {
+    hidden: Vec<f32>,
+    norm: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_scores: Vec<f32>,
+    attn: Vec<f32>,
+    attn_out: Vec<f32>,
+    mlp_gate: Vec<f32>,
+    mlp_up: Vec<f32>,
+    mlp_hidden: Vec<f32>,
+    mlp_down: Vec<f32>,
+    layer_kv: Vec<CpuDecodeLayerKvCache>,
+    started: bool,
+}
+
+impl CpuDecodeScratch {
+    fn reset(&mut self) {
+        self.started = false;
+        for layer in self.layer_kv.iter_mut() {
+            layer.reset();
+        }
+    }
+
+    fn ensure_layer_count(&mut self, layer_count: usize) {
+        self.layer_kv
+            .resize_with(layer_count, CpuDecodeLayerKvCache::default);
+    }
+}
+
 fn masked_fill(on_false: &Tensor, mask: &Tensor, on_true: &Tensor) -> Result<Tensor> {
     let shape = mask.shape();
     let m = mask.where_cond(&on_true.broadcast_as(shape.dims())?, on_false)?;
@@ -390,11 +741,67 @@ fn validate_kv_tensors(k: &Tensor, v: &Tensor) -> Result<(usize, usize, usize, u
     Ok((b_sz, n_kv_head, seq_len, head_dim))
 }
 
+fn copy_tensor_cache_to_cpu_f16(
+    src: &Tensor,
+    dst: &mut [f16],
+    len: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    dst_capacity: usize,
+) -> Result<()> {
+    let (b_sz, src_n_kv_head, src_len, src_head_dim) = src.dims4()?;
+    if b_sz != 1 || src_n_kv_head != n_kv_head || src_len < len || src_head_dim != head_dim {
+        candle::bail!(
+            "CPU decode KV cache init shape mismatch, got {:?}, expected [1, {n_kv_head}, >= {len}, {head_dim}]",
+            src.dims()
+        )
+    }
+    if dst.len() < dst_capacity * n_kv_head * head_dim {
+        candle::bail!(
+            "CPU decode KV destination too short: {}, expected at least {}",
+            dst.len(),
+            dst_capacity * n_kv_head * head_dim
+        )
+    }
+    let (storage, layout) = src.storage_and_layout();
+    let stride = layout.stride();
+    if stride.len() != 4 || !src.device().is_cpu() {
+        candle::bail!("CPU decode KV cache init expects a CPU rank-4 tensor")
+    }
+    let start = layout.start_offset();
+    match &*storage {
+        Storage::Cpu(CpuStorage::F16(data)) => {
+            for pos in 0..len {
+                for head in 0..n_kv_head {
+                    let src_base = start + head * stride[1] + pos * stride[2];
+                    let dst_base = (pos * n_kv_head + head) * head_dim;
+                    for dim in 0..head_dim {
+                        dst[dst_base + dim] = data[src_base + dim * stride[3]];
+                    }
+                }
+            }
+        }
+        Storage::Cpu(CpuStorage::F32(data)) => {
+            for pos in 0..len {
+                for head in 0..n_kv_head {
+                    let src_base = start + head * stride[1] + pos * stride[2];
+                    let dst_base = (pos * n_kv_head + head) * head_dim;
+                    for dim in 0..head_dim {
+                        dst[dst_base + dim] = f16::from_f32(data[src_base + dim * stride[3]]);
+                    }
+                }
+            }
+        }
+        _ => candle::bail!("CPU decode KV cache init expects CPU f16/f32 storage"),
+    }
+    Ok(())
+}
+
 fn cpu_f16_kv_cache_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("CANDLE_CPU_F16_KV_CACHE") {
-        Ok(value) => !value.is_empty() && value != "0",
-        Err(_) => false,
+    *ENABLED.get_or_init(|| match std::env::var("CANDLE_DISABLE_CPU_F16_KV_CACHE") {
+        Ok(value) => value.is_empty() || value == "0",
+        Err(_) => true,
     })
 }
 
@@ -668,12 +1075,504 @@ fn decode_attention_f32_q_f16_kv_cpu(
     )))
 }
 
+fn rope_i_decode_f32_cpu(
+    x: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    index_pos: usize,
+) -> Result<Option<Tensor>> {
+    if !x.device().is_cpu()
+        || x.dtype() != DType::F32
+        || cos.dtype() != DType::F32
+        || sin.dtype() != DType::F32
+    {
+        return Ok(None);
+    }
+
+    let (b_sz, n_head, seq_len, head_dim) = x.dims4()?;
+    if b_sz != 1 || seq_len != 1 || head_dim % 2 != 0 {
+        return Ok(None);
+    }
+
+    let (cos_seq_len, cos_dim) = cos.dims2()?;
+    let (sin_seq_len, sin_dim) = sin.dims2()?;
+    if index_pos >= cos_seq_len
+        || index_pos >= sin_seq_len
+        || cos_dim != head_dim / 2
+        || sin_dim != head_dim / 2
+    {
+        return Ok(None);
+    }
+
+    let (x_storage, x_layout) = x.storage_and_layout();
+    let x_data = match &*x_storage {
+        Storage::Cpu(CpuStorage::F32(data)) => data,
+        _ => return Ok(None),
+    };
+    let Some((x_start, x_end)) = x_layout.contiguous_offsets() else {
+        return Ok(None);
+    };
+    let x_data = &x_data[x_start..x_end];
+    if x_data.len() != n_head * head_dim {
+        return Ok(None);
+    }
+
+    let (cos_storage, cos_layout) = cos.storage_and_layout();
+    let cos_data = match &*cos_storage {
+        Storage::Cpu(CpuStorage::F32(data)) => data,
+        _ => return Ok(None),
+    };
+    if cos_layout.stride() != [cos_dim, 1] {
+        return Ok(None);
+    }
+    let cos_start = cos_layout.start_offset() + index_pos * cos_dim;
+    let cos_row = &cos_data[cos_start..cos_start + cos_dim];
+
+    let (sin_storage, sin_layout) = sin.storage_and_layout();
+    let sin_data = match &*sin_storage {
+        Storage::Cpu(CpuStorage::F32(data)) => data,
+        _ => return Ok(None),
+    };
+    if sin_layout.stride() != [sin_dim, 1] {
+        return Ok(None);
+    }
+    let sin_start = sin_layout.start_offset() + index_pos * sin_dim;
+    let sin_row = &sin_data[sin_start..sin_start + sin_dim];
+
+    let mut out = vec![0f32; n_head * head_dim];
+    for head_idx in 0..n_head {
+        let head_offset = head_idx * head_dim;
+        for dim_idx in (0..head_dim).step_by(2) {
+            let rope_idx = dim_idx / 2;
+            let x0 = x_data[head_offset + dim_idx];
+            let x1 = x_data[head_offset + dim_idx + 1];
+            let cos = cos_row[rope_idx];
+            let sin = sin_row[rope_idx];
+            out[head_offset + dim_idx] = x0 * cos - x1 * sin;
+            out[head_offset + dim_idx + 1] = x0 * sin + x1 * cos;
+        }
+    }
+
+    Ok(Some(Tensor::from_storage(
+        Storage::Cpu(CpuStorage::F32(out)),
+        (b_sz, n_head, seq_len, head_dim),
+        candle::op::BackpropOp::none(),
+        false,
+    )))
+}
+
+fn cpu_decode_executor_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("CANDLE_DISABLE_LLAMA_CPU_DECODE") {
+        Ok(value) => value.is_empty() || value == "0",
+        Err(_) => true,
+    })
+}
+
+fn cpu_decode_token_id(x: &Tensor) -> Result<Option<usize>> {
+    if !x.device().is_cpu() {
+        return Ok(None);
+    }
+    let Ok((b_sz, seq_len)) = x.dims2() else {
+        return Ok(None);
+    };
+    if b_sz != 1 || seq_len != 1 {
+        return Ok(None);
+    }
+    let (storage, layout) = x.storage_and_layout();
+    let offset = layout.start_offset();
+    match &*storage {
+        Storage::Cpu(CpuStorage::U32(data)) => Ok(Some(data[offset] as usize)),
+        Storage::Cpu(CpuStorage::U8(data)) => Ok(Some(data[offset] as usize)),
+        Storage::Cpu(CpuStorage::I64(data)) => {
+            let token = data[offset];
+            if token < 0 {
+                candle::bail!("negative token id {token}")
+            }
+            Ok(Some(token as usize))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn embedding_cpu_f32_eligible(embedding: &Embedding) -> bool {
+    let embeddings = embedding.embeddings();
+    embeddings.device().is_cpu() && embeddings.dtype() == DType::F32 && embeddings.dims().len() == 2
+}
+
+fn copy_embedding_row_f32(embedding: &Embedding, token_id: usize, dst: &mut [f32]) -> Result<()> {
+    let embeddings = embedding.embeddings();
+    let (vocab_size, hidden_dim) = embeddings.dims2()?;
+    if token_id >= vocab_size {
+        candle::bail!("token id {token_id} outside embedding vocab size {vocab_size}")
+    }
+    if dst.len() != hidden_dim {
+        candle::bail!(
+            "embedding output length {} incompatible with hidden dim {hidden_dim}",
+            dst.len()
+        )
+    }
+    let (storage, layout) = embeddings.storage_and_layout();
+    let stride = layout.stride();
+    if stride.len() != 2 {
+        candle::bail!("embedding table must be rank 2")
+    }
+    let data = match &*storage {
+        Storage::Cpu(CpuStorage::F32(data)) => data.as_slice(),
+        _ => candle::bail!("CPU decode embedding path expects CPU f32 embeddings"),
+    };
+    let row_base = layout.start_offset() + token_id * stride[0];
+    for (dim, dst) in dst.iter_mut().enumerate() {
+        *dst = data[row_base + dim * stride[1]];
+    }
+    Ok(())
+}
+
+fn rope_tables_f32_eligible(cos: &Tensor, sin: &Tensor, head_dim: usize) -> bool {
+    if !cos.device().is_cpu()
+        || !sin.device().is_cpu()
+        || cos.dtype() != DType::F32
+        || sin.dtype() != DType::F32
+        || head_dim % 2 != 0
+    {
+        return false;
+    }
+    let Ok((_cos_seq_len, cos_dim)) = cos.dims2() else {
+        return false;
+    };
+    let Ok((_sin_seq_len, sin_dim)) = sin.dims2() else {
+        return false;
+    };
+    cos_dim == head_dim / 2 && sin_dim == head_dim / 2
+}
+
+fn apply_rope_f32_slice_in_place(
+    x: &mut [f32],
+    n_head: usize,
+    head_dim: usize,
+    cos: &Tensor,
+    sin: &Tensor,
+    index_pos: usize,
+) -> Result<()> {
+    if x.len() != n_head * head_dim {
+        candle::bail!(
+            "RoPE slice length {} incompatible with ({n_head}, {head_dim})",
+            x.len()
+        )
+    }
+    if head_dim % 2 != 0 {
+        candle::bail!("RoPE head dimension {head_dim} is not even")
+    }
+    let (cos_seq_len, cos_dim) = cos.dims2()?;
+    let (sin_seq_len, sin_dim) = sin.dims2()?;
+    if index_pos >= cos_seq_len
+        || index_pos >= sin_seq_len
+        || cos_dim != head_dim / 2
+        || sin_dim != head_dim / 2
+    {
+        candle::bail!(
+            "RoPE table shape mismatch at position {index_pos}, cos={:?}, sin={:?}, head_dim={head_dim}",
+            cos.dims(),
+            sin.dims()
+        )
+    }
+    let (cos_storage, cos_layout) = cos.storage_and_layout();
+    let cos_data = match &*cos_storage {
+        Storage::Cpu(CpuStorage::F32(data)) => data.as_slice(),
+        _ => candle::bail!("CPU decode RoPE expects CPU f32 cos table"),
+    };
+    let (sin_storage, sin_layout) = sin.storage_and_layout();
+    let sin_data = match &*sin_storage {
+        Storage::Cpu(CpuStorage::F32(data)) => data.as_slice(),
+        _ => candle::bail!("CPU decode RoPE expects CPU f32 sin table"),
+    };
+    let cos_stride = cos_layout.stride();
+    let sin_stride = sin_layout.stride();
+    if cos_stride.len() != 2 || sin_stride.len() != 2 {
+        candle::bail!("CPU decode RoPE expects rank-2 tables")
+    }
+    let cos_start = cos_layout.start_offset() + index_pos * cos_stride[0];
+    let sin_start = sin_layout.start_offset() + index_pos * sin_stride[0];
+
+    if x86_avx2_fma_enabled() && cos_stride[1] == 1 && sin_stride[1] == 1 {
+        let cos_row = &cos_data[cos_start..cos_start + head_dim / 2];
+        let sin_row = &sin_data[sin_start..sin_start + head_dim / 2];
+        unsafe {
+            apply_rope_f32_slice_in_place_avx2(x, n_head, head_dim, cos_row, sin_row);
+        }
+        return Ok(());
+    }
+
+    for head_idx in 0..n_head {
+        let head_offset = head_idx * head_dim;
+        for dim_idx in (0..head_dim).step_by(2) {
+            let rope_idx = dim_idx / 2;
+            let x0 = x[head_offset + dim_idx];
+            let x1 = x[head_offset + dim_idx + 1];
+            let cos = cos_data[cos_start + rope_idx * cos_stride[1]];
+            let sin = sin_data[sin_start + rope_idx * sin_stride[1]];
+            x[head_offset + dim_idx] = x0 * cos - x1 * sin;
+            x[head_offset + dim_idx + 1] = x0 * sin + x1 * cos;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn x86_avx2_fma_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    })
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn x86_avx2_fma_enabled() -> bool {
+    false
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn x86_avx2_f16c_fma_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("f16c")
+            && std::is_x86_feature_detected!("fma")
+    })
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn x86_avx2_f16c_fma_enabled() -> bool {
+    false
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn apply_rope_f32_slice_in_place_avx2(
+    x: &mut [f32],
+    n_head: usize,
+    head_dim: usize,
+    cos: &[f32],
+    sin: &[f32],
+) {
+    let pairs = head_dim / 2;
+    for head_idx in 0..n_head {
+        let head_offset = head_idx * head_dim;
+        let mut rope_idx = 0;
+        while rope_idx + 8 <= pairs {
+            let x_base = head_offset + rope_idx * 2;
+            let x0 = _mm256_set_ps(
+                x[x_base + 14],
+                x[x_base + 12],
+                x[x_base + 10],
+                x[x_base + 8],
+                x[x_base + 6],
+                x[x_base + 4],
+                x[x_base + 2],
+                x[x_base],
+            );
+            let x1 = _mm256_set_ps(
+                x[x_base + 15],
+                x[x_base + 13],
+                x[x_base + 11],
+                x[x_base + 9],
+                x[x_base + 7],
+                x[x_base + 5],
+                x[x_base + 3],
+                x[x_base + 1],
+            );
+            let cos = _mm256_loadu_ps(cos.as_ptr().add(rope_idx));
+            let sin = _mm256_loadu_ps(sin.as_ptr().add(rope_idx));
+            let y0 = _mm256_fnmadd_ps(x1, sin, _mm256_mul_ps(x0, cos));
+            let y1 = _mm256_fmadd_ps(x0, sin, _mm256_mul_ps(x1, cos));
+
+            let mut y0_arr = [0f32; 8];
+            let mut y1_arr = [0f32; 8];
+            _mm256_storeu_ps(y0_arr.as_mut_ptr(), y0);
+            _mm256_storeu_ps(y1_arr.as_mut_ptr(), y1);
+            for lane in 0..8 {
+                x[x_base + lane * 2] = y0_arr[lane];
+                x[x_base + lane * 2 + 1] = y1_arr[lane];
+            }
+            rope_idx += 8;
+        }
+
+        while rope_idx < pairs {
+            let dim_idx = rope_idx * 2;
+            let x0 = x[head_offset + dim_idx];
+            let x1 = x[head_offset + dim_idx + 1];
+            let cos = cos[rope_idx];
+            let sin = sin[rope_idx];
+            x[head_offset + dim_idx] = x0 * cos - x1 * sin;
+            x[head_offset + dim_idx + 1] = x0 * sin + x1 * cos;
+            rope_idx += 1;
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+unsafe fn apply_rope_f32_slice_in_place_avx2(
+    _x: &mut [f32],
+    _n_head: usize,
+    _head_dim: usize,
+    _cos: &[f32],
+    _sin: &[f32],
+) {
+}
+
+fn dot_f32_f16(q: &[f32], k: &[f16], use_simd: bool) -> f32 {
+    debug_assert_eq!(q.len(), k.len());
+    if use_simd {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        unsafe {
+            return dot_f32_f16_avx2(q, k);
+        }
+    }
+    q.iter()
+        .zip(k.iter())
+        .map(|(q, k)| *q * k.to_f32())
+        .sum::<f32>()
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,f16c,fma")]
+unsafe fn dot_f32_f16_avx2(q: &[f32], k: &[f16]) -> f32 {
+    let mut acc = _mm256_setzero_ps();
+    let mut idx = 0;
+    while idx + 8 <= q.len() {
+        let qv = _mm256_loadu_ps(q.as_ptr().add(idx));
+        let kv = _mm_loadu_si128(k.as_ptr().add(idx) as *const __m128i);
+        let kv = _mm256_cvtph_ps(kv);
+        acc = _mm256_fmadd_ps(qv, kv, acc);
+        idx += 8;
+    }
+
+    let mut tmp = [0f32; 8];
+    _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
+    let mut sum = tmp.iter().sum::<f32>();
+    while idx < q.len() {
+        sum += q[idx] * k[idx].to_f32();
+        idx += 1;
+    }
+    sum
+}
+
+fn accumulate_weighted_f16(weight: f32, v: &[f16], out: &mut [f32], use_simd: bool) {
+    debug_assert_eq!(v.len(), out.len());
+    if use_simd {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        unsafe {
+            accumulate_weighted_f16_avx2(weight, v, out);
+            return;
+        }
+    }
+    for (dst, v) in out.iter_mut().zip(v.iter()) {
+        *dst += weight * v.to_f32();
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,f16c,fma")]
+unsafe fn accumulate_weighted_f16_avx2(weight: f32, v: &[f16], out: &mut [f32]) {
+    let weight = _mm256_set1_ps(weight);
+    let mut idx = 0;
+    while idx + 8 <= v.len() {
+        let vv = _mm_loadu_si128(v.as_ptr().add(idx) as *const __m128i);
+        let vv = _mm256_cvtph_ps(vv);
+        let dst = _mm256_loadu_ps(out.as_ptr().add(idx));
+        let dst = _mm256_fmadd_ps(weight, vv, dst);
+        _mm256_storeu_ps(out.as_mut_ptr().add(idx), dst);
+        idx += 8;
+    }
+    while idx < v.len() {
+        out[idx] += _mm256_cvtss_f32(weight) * v[idx].to_f32();
+        idx += 1;
+    }
+}
+
+fn decode_attention_f32_q_cpu_f16_kv_cache(
+    q: &[f32],
+    cache: &CpuDecodeLayerKvCache,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    scores: &mut Vec<f32>,
+    out: &mut [f32],
+) -> Result<()> {
+    if n_kv_head == 0 || n_head == 0 || n_head % n_kv_head != 0 {
+        candle::bail!(
+            "invalid attention head configuration: n_head={n_head}, n_kv_head={n_kv_head}"
+        )
+    }
+    if q.len() != n_head * head_dim || out.len() != n_head * head_dim {
+        candle::bail!(
+            "attention slice shape mismatch, q={}, out={}, expected {}",
+            q.len(),
+            out.len(),
+            n_head * head_dim
+        )
+    }
+    if cache.len == 0 {
+        candle::bail!("CPU decode attention cache is empty")
+    }
+    scores.resize(cache.len, 0.0);
+    out.fill(0.0);
+    let n_rep = n_head / n_kv_head;
+    let kv_dim = n_kv_head * head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let use_simd = x86_avx2_f16c_fma_enabled();
+
+    for q_head in 0..n_head {
+        let kv_head = q_head / n_rep;
+        let q_base = q_head * head_dim;
+        let mut max_score = f32::NEG_INFINITY;
+        for (pos, score) in scores.iter_mut().enumerate() {
+            let kv_base = pos * kv_dim + kv_head * head_dim;
+            let dot = dot_f32_f16(
+                &q[q_base..q_base + head_dim],
+                &cache.k[kv_base..kv_base + head_dim],
+                use_simd,
+            );
+            let scaled = dot * scale;
+            *score = scaled;
+            max_score = max_score.max(scaled);
+        }
+
+        let mut denom = 0f32;
+        for score in scores.iter_mut() {
+            *score = (*score - max_score).exp();
+            denom += *score;
+        }
+        if denom == 0.0 {
+            continue;
+        }
+
+        let out_base = q_head * head_dim;
+        for (pos, &score) in scores.iter().enumerate() {
+            let weight = score / denom;
+            let kv_base = pos * kv_dim + kv_head * head_dim;
+            accumulate_weighted_f16(
+                weight,
+                &cache.v[kv_base..kv_base + head_dim],
+                &mut out[out_base..out_base + head_dim],
+                use_simd,
+            );
+        }
+    }
+    Ok(())
+}
 
 impl LayerWeights {
     fn apply_rotary_emb(&self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
         let _enter = self.span_rot.enter();
         let (_b_sz, _n_head, seq_len, _n_embd) = x.dims4()?;
         decode_profile::record("attn_rope", || {
+            if seq_len == 1 {
+                if let Some(rotated) = rope_i_decode_f32_cpu(x, &self.cos, &self.sin, index_pos)? {
+                    return Ok(rotated);
+                }
+            }
+
             let cos = self.cos.narrow(0, index_pos, seq_len)?;
             let sin = self.sin.narrow(0, index_pos, seq_len)?;
             // The call to contiguous below is only necessary when processing the prompt.
@@ -797,6 +1696,7 @@ pub struct ModelWeights {
     /// kv_len = index_pos + seq_len, so the mask is rectangular when prefix
     /// KV cache entries exist (index_pos > 0).
     masks: HashMap<(usize, usize), Tensor>,
+    cpu_decode: CpuDecodeScratch,
     span: tracing::Span,
     span_output: tracing::Span,
 }
@@ -879,6 +1779,7 @@ impl ModelWeights {
             norm,
             output: QMatMul::from_qtensor_named(output, "output")?,
             masks: HashMap::new(),
+            cpu_decode: CpuDecodeScratch::default(),
             span,
             span_output,
         })
@@ -1014,6 +1915,7 @@ impl ModelWeights {
             norm,
             output: QMatMul::from_qtensor_named(output, "output")?,
             masks: HashMap::new(),
+            cpu_decode: CpuDecodeScratch::default(),
             span,
             span_output,
         })
@@ -1051,9 +1953,298 @@ impl ModelWeights {
         }
     }
 
-    pub fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
-        let (_b_sz, seq_len) = x.dims2()?;
-        let _profile_guard = decode_profile::enter_decode(seq_len == 1 && index_pos > 0);
+    fn qmatmul_f32_slice_eligible(qmatmul: &QMatMul, input_dim: usize, output_dim: usize) -> bool {
+        qmatmul.is_f32_slice_eligible()
+            && qmatmul.input_dim() == Some(input_dim)
+            && qmatmul.output_dim() == Some(output_dim)
+    }
+
+    fn cpu_decode_eligible(&self, x: &Tensor, index_pos: usize) -> Result<bool> {
+        if !cpu_decode_executor_enabled() || index_pos == 0 || !x.device().is_cpu() {
+            return Ok(false);
+        }
+        let Some(token_id) = cpu_decode_token_id(x)? else {
+            return Ok(false);
+        };
+        self.cpu_decode_token_eligible(token_id, index_pos)
+    }
+
+    fn cpu_decode_token_eligible(&self, token_id: usize, index_pos: usize) -> Result<bool> {
+        if !cpu_decode_executor_enabled() || index_pos == 0 {
+            return Ok(false);
+        }
+        if !embedding_cpu_f32_eligible(&self.tok_embeddings) {
+            return Ok(false);
+        }
+        let (vocab_size, hidden_dim) = self.tok_embeddings.embeddings().dims2()?;
+        if token_id >= vocab_size {
+            return Ok(false);
+        }
+        if !self.norm.is_f32_slice_eligible(hidden_dim)
+            || !Self::qmatmul_f32_slice_eligible(
+                &self.output,
+                hidden_dim,
+                self.output.output_dim().unwrap_or(0),
+            )
+        {
+            return Ok(false);
+        }
+
+        for layer in self.layers.iter() {
+            let q_dim = layer.n_head * layer.head_dim;
+            let kv_dim = layer.n_kv_head * layer.head_dim;
+            if q_dim != hidden_dim
+                || layer.n_head == 0
+                || layer.n_kv_head == 0
+                || layer.n_head % layer.n_kv_head != 0
+                || !rope_tables_f32_eligible(&layer.cos, &layer.sin, layer.head_dim)
+                || index_pos >= layer.cos.dim(0)?
+                || index_pos >= layer.sin.dim(0)?
+                || !layer.attention_norm.is_f32_slice_eligible(hidden_dim)
+                || !layer.ffn_norm.is_f32_slice_eligible(hidden_dim)
+                || !Self::qmatmul_f32_slice_eligible(&layer.attention_wq, hidden_dim, q_dim)
+                || !Self::qmatmul_f32_slice_eligible(&layer.attention_wk, hidden_dim, kv_dim)
+                || !Self::qmatmul_f32_slice_eligible(&layer.attention_wv, hidden_dim, kv_dim)
+                || !Self::qmatmul_f32_slice_eligible(&layer.attention_wo, q_dim, hidden_dim)
+            {
+                return Ok(false);
+            }
+
+            let MlpOrMoe::Mlp(mlp) = &layer.mlp_or_moe else {
+                return Ok(false);
+            };
+            let Some(intermediate_dim) = mlp.feed_forward_w1.output_dim() else {
+                return Ok(false);
+            };
+            if !Self::qmatmul_f32_slice_eligible(&mlp.feed_forward_w1, hidden_dim, intermediate_dim)
+                || !Self::qmatmul_f32_slice_eligible(
+                    &mlp.feed_forward_w3,
+                    hidden_dim,
+                    intermediate_dim,
+                )
+                || !Self::qmatmul_f32_slice_eligible(
+                    &mlp.feed_forward_w2,
+                    intermediate_dim,
+                    hidden_dim,
+                )
+            {
+                return Ok(false);
+            }
+
+            if !self.cpu_decode.started {
+                let Some(kv_cache) = layer.kv_cache.as_ref() else {
+                    return Ok(false);
+                };
+                if kv_cache.len < index_pos {
+                    return Ok(false);
+                }
+            }
+        }
+
+        Ok(true)
+    }
+
+    fn forward_decode_cpu(&mut self, x: &Tensor, index_pos: usize) -> Result<Option<Tensor>> {
+        if !self.cpu_decode_eligible(x, index_pos)? {
+            if self.cpu_decode.started && index_pos > 0 {
+                candle::bail!(
+                    "CPU decode executor has already updated its KV cache; refusing to fall back to the stale tensor KV cache"
+                )
+            }
+            return Ok(None);
+        }
+        let token_id = cpu_decode_token_id(x)?.expect("eligibility checked token id");
+        decode_profile::record("cpu_decode_total", || {
+            self.forward_decode_cpu_impl(token_id, index_pos).map(Some)
+        })
+    }
+
+    fn forward_decode_cpu_impl(&mut self, token_id: usize, index_pos: usize) -> Result<Tensor> {
+        let vocab_out = self
+            .output
+            .output_dim()
+            .expect("eligibility checked output dim");
+        let mut logits = Vec::with_capacity(vocab_out);
+        self.forward_decode_cpu_impl_into(token_id, index_pos, &mut logits)?;
+        Ok(Tensor::from_storage(
+            Storage::Cpu(CpuStorage::F32(logits)),
+            (1, vocab_out),
+            candle::op::BackpropOp::none(),
+            false,
+        ))
+    }
+
+    fn forward_decode_cpu_impl_into(
+        &mut self,
+        token_id: usize,
+        index_pos: usize,
+        logits: &mut Vec<f32>,
+    ) -> Result<()> {
+        let (_vocab_size, hidden_dim) = self.tok_embeddings.embeddings().dims2()?;
+        let vocab_out = self
+            .output
+            .output_dim()
+            .expect("eligibility checked output dim");
+
+        let scratch = &mut self.cpu_decode;
+        scratch.ensure_layer_count(self.layers.len());
+        scratch.hidden.resize(hidden_dim, 0.0);
+        copy_embedding_row_f32(&self.tok_embeddings, token_id, &mut scratch.hidden)?;
+        scratch.started = true;
+
+        for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+            let q_dim = layer.n_head * layer.head_dim;
+            let kv_dim = layer.n_kv_head * layer.head_dim;
+
+            decode_profile::record("cpu_decode_attention_norm", || {
+                scratch.norm.resize(hidden_dim, 0.0);
+                layer
+                    .attention_norm
+                    .forward_f32_slice_into(&scratch.hidden, &mut scratch.norm)
+            })?;
+
+            scratch.q.resize(q_dim, 0.0);
+            scratch.k.resize(kv_dim, 0.0);
+            scratch.v.resize(kv_dim, 0.0);
+            layer.attention_wq.forward_f32_slice_into(
+                &scratch.norm,
+                1,
+                hidden_dim,
+                &mut scratch.q,
+            )?;
+            layer.attention_wk.forward_f32_slice_into(
+                &scratch.norm,
+                1,
+                hidden_dim,
+                &mut scratch.k,
+            )?;
+            layer.attention_wv.forward_f32_slice_into(
+                &scratch.norm,
+                1,
+                hidden_dim,
+                &mut scratch.v,
+            )?;
+
+            decode_profile::record("cpu_decode_rope", || {
+                apply_rope_f32_slice_in_place(
+                    &mut scratch.q,
+                    layer.n_head,
+                    layer.head_dim,
+                    &layer.cos,
+                    &layer.sin,
+                    index_pos,
+                )?;
+                apply_rope_f32_slice_in_place(
+                    &mut scratch.k,
+                    layer.n_kv_head,
+                    layer.head_dim,
+                    &layer.cos,
+                    &layer.sin,
+                    index_pos,
+                )
+            })?;
+
+            let layer_cache = &mut scratch.layer_kv[layer_idx];
+            decode_profile::record("cpu_decode_kv_cache", || {
+                layer_cache.prepare_for_append(
+                    layer.kv_cache.as_ref(),
+                    index_pos,
+                    layer.n_kv_head,
+                    layer.head_dim,
+                )?;
+                layer_cache.append_f32(&scratch.k, &scratch.v, index_pos)
+            })?;
+
+            scratch.attn.resize(q_dim, 0.0);
+            decode_profile::record("cpu_decode_attention_core", || {
+                decode_attention_f32_q_cpu_f16_kv_cache(
+                    &scratch.q,
+                    layer_cache,
+                    layer.n_head,
+                    layer.n_kv_head,
+                    layer.head_dim,
+                    &mut scratch.attn_scores,
+                    &mut scratch.attn,
+                )
+            })?;
+
+            scratch.attn_out.resize(hidden_dim, 0.0);
+            layer.attention_wo.forward_f32_slice_into(
+                &scratch.attn,
+                1,
+                q_dim,
+                &mut scratch.attn_out,
+            )?;
+            decode_profile::record("cpu_decode_attn_residual_add", || {
+                for idx in 0..hidden_dim {
+                    scratch.hidden[idx] += scratch.attn_out[idx];
+                }
+                Ok(())
+            })?;
+
+            decode_profile::record("cpu_decode_ffn_norm", || {
+                scratch.norm.resize(hidden_dim, 0.0);
+                layer
+                    .ffn_norm
+                    .forward_f32_slice_into(&scratch.hidden, &mut scratch.norm)
+            })?;
+
+            let MlpOrMoe::Mlp(mlp) = &layer.mlp_or_moe else {
+                candle::bail!("CPU decode executor does not support MoE layers")
+            };
+            let intermediate_dim = mlp
+                .feed_forward_w1
+                .output_dim()
+                .expect("eligibility checked MLP dim");
+            scratch.mlp_gate.resize(intermediate_dim, 0.0);
+            scratch.mlp_up.resize(intermediate_dim, 0.0);
+            scratch.mlp_hidden.resize(intermediate_dim, 0.0);
+            mlp.feed_forward_w1.forward_f32_slice_into(
+                &scratch.norm,
+                1,
+                hidden_dim,
+                &mut scratch.mlp_gate,
+            )?;
+            mlp.feed_forward_w3.forward_f32_slice_into(
+                &scratch.norm,
+                1,
+                hidden_dim,
+                &mut scratch.mlp_up,
+            )?;
+            decode_profile::record("cpu_decode_mlp_silu_mul", || {
+                for idx in 0..intermediate_dim {
+                    let gate = scratch.mlp_gate[idx];
+                    scratch.mlp_hidden[idx] = (gate / (1.0 + (-gate).exp())) * scratch.mlp_up[idx];
+                }
+                Ok(())
+            })?;
+            scratch.mlp_down.resize(hidden_dim, 0.0);
+            mlp.feed_forward_w2.forward_f32_slice_into(
+                &scratch.mlp_hidden,
+                1,
+                intermediate_dim,
+                &mut scratch.mlp_down,
+            )?;
+            decode_profile::record("cpu_decode_mlp_residual_add", || {
+                for idx in 0..hidden_dim {
+                    scratch.hidden[idx] += scratch.mlp_down[idx];
+                }
+                Ok(())
+            })?;
+        }
+
+        decode_profile::record("cpu_decode_final_norm", || {
+            scratch.norm.resize(hidden_dim, 0.0);
+            self.norm
+                .forward_f32_slice_into(&scratch.hidden, &mut scratch.norm)
+        })?;
+        logits.resize(vocab_out, 0.0);
+        self.output
+            .forward_f32_slice_into(&scratch.norm, 1, hidden_dim, logits)?;
+        Ok(())
+    }
+
+    fn forward_tensor(&mut self, x: &Tensor, index_pos: usize, seq_len: usize) -> Result<Tensor> {
         decode_profile::record("model.forward", || {
             let mask = if seq_len == 1 {
                 None
@@ -1087,16 +2278,84 @@ impl ModelWeights {
             self.output.forward(&x)
         })
     }
+
+    pub fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+        let (_b_sz, seq_len) = x.dims2()?;
+        let _profile_guard = decode_profile::enter_decode(seq_len == 1 && index_pos > 0);
+        let _fastpath_guard = decode_fastpath::enter(seq_len == 1 && index_pos > 0);
+        if index_pos == 0 {
+            self.cpu_decode.reset();
+        }
+        if let Some(logits) = self.forward_decode_cpu(x, index_pos)? {
+            return Ok(logits);
+        }
+        self.forward_tensor(x, index_pos, seq_len)
+    }
+
+    #[doc(hidden)]
+    pub fn forward_decode_token_into(
+        &mut self,
+        token_id: u32,
+        index_pos: usize,
+        logits: &mut Vec<f32>,
+    ) -> Result<bool> {
+        let _profile_guard = decode_profile::enter_decode(index_pos > 0);
+        let _fastpath_guard = decode_fastpath::enter(index_pos > 0);
+        let token_id = token_id as usize;
+        if !self.cpu_decode_token_eligible(token_id, index_pos)? {
+            if self.cpu_decode.started && index_pos > 0 {
+                candle::bail!(
+                    "CPU decode executor has already updated its KV cache; refusing to fall back to the stale tensor KV cache"
+                )
+            }
+            return Ok(false);
+        }
+        decode_profile::record("cpu_decode_total", || {
+            self.forward_decode_cpu_impl_into(token_id, index_pos, logits)?;
+            Ok(true)
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        attention_with_repeat_kv, decode_attention_f32_q_f16_kv_cpu,
-        decode_attention_without_repeat_kv, write_kv_cache, KV_CACHE_MIN_CAPACITY,
+        attention_with_repeat_kv, copy_embedding_row_f32, decode_attention_f32_q_cpu_f16_kv_cache,
+        decode_attention_f32_q_f16_kv_cpu, decode_attention_without_repeat_kv, decode_fastpath,
+        precomput_freqs_cis, rope_i_decode_f32_cpu, write_kv_cache, CpuDecodeLayerKvCache,
+        CpuDecodeScratch, LayerWeights, Mlp, MlpOrMoe, ModelWeights, QMatMul,
+        KV_CACHE_MIN_CAPACITY,
     };
+    use crate::quantized_nn::RmsNorm;
     use crate::utils::build_causal_mask;
-    use candle::{DType, Device, Result, Tensor};
+    use candle::quantized::{GgmlDType, QTensor};
+    use candle::{DType, Device, Module, Result, Tensor};
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use std::collections::HashMap;
+
+    static LLAMA_FASTPATH_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct LlamaFastpathEnvGuard {
+        old: Option<std::ffi::OsString>,
+    }
+
+    impl LlamaFastpathEnvGuard {
+        fn set_enabled() -> Self {
+            let old = std::env::var_os("CANDLE_ENABLE_LLAMA_DECODE_FASTPATH");
+            std::env::set_var("CANDLE_ENABLE_LLAMA_DECODE_FASTPATH", "1");
+            Self { old }
+        }
+    }
+
+    impl Drop for LlamaFastpathEnvGuard {
+        fn drop(&mut self) {
+            if let Some(old) = self.old.as_ref() {
+                std::env::set_var("CANDLE_ENABLE_LLAMA_DECODE_FASTPATH", old);
+            } else {
+                std::env::remove_var("CANDLE_ENABLE_LLAMA_DECODE_FASTPATH");
+            }
+        }
+    }
 
     fn sequential_tensor(
         start: f32,
@@ -1112,8 +2371,8 @@ mod tests {
 
     fn assert_close(lhs: &Tensor, rhs: &Tensor, tolerance: f32) -> Result<()> {
         assert_eq!(lhs.dims(), rhs.dims());
-        let lhs = lhs.flatten_all()?.to_vec1::<f32>()?;
-        let rhs = rhs.flatten_all()?.to_vec1::<f32>()?;
+        let lhs = lhs.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let rhs = rhs.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
         let max_diff = lhs
             .iter()
             .zip(rhs.iter())
@@ -1124,6 +2383,168 @@ mod tests {
             "max diff {max_diff} exceeded tolerance {tolerance}"
         );
         Ok(())
+    }
+
+    fn random_qmatmul(
+        rng: &mut StdRng,
+        out_dim: usize,
+        in_dim: usize,
+        device: &Device,
+    ) -> Result<QMatMul> {
+        let values = (0..out_dim * in_dim)
+            .map(|_| rng.random::<f32>() - 0.5)
+            .collect::<Vec<_>>();
+        let tensor = Tensor::from_vec(values, (out_dim, in_dim), device)?;
+        let qtensor = QTensor::quantize(&tensor, GgmlDType::Q4_0)?;
+        QMatMul::from_qtensor_named(qtensor, "test")
+    }
+
+    fn random_rms_norm(rng: &mut StdRng, size: usize, device: &Device) -> Result<RmsNorm> {
+        let values = (0..size)
+            .map(|_| 0.75 + rng.random::<f32>() * 0.5)
+            .collect::<Vec<_>>();
+        let tensor = Tensor::from_vec(values, size, device)?;
+        let qtensor = QTensor::quantize(&tensor, GgmlDType::F32)?;
+        RmsNorm::from_qtensor(qtensor, 1e-5)
+    }
+
+    fn build_synthetic_model(device: &Device) -> Result<ModelWeights> {
+        let hidden_dim = 32;
+        let n_head = 4;
+        let n_kv_head = 2;
+        let head_dim = 8;
+        let intermediate_dim = 64;
+        let vocab_size = 64;
+        let layer_count = 2;
+        let mut rng = StdRng::seed_from_u64(2718281828459045);
+        let (cos, sin) = precomput_freqs_cis(head_dim, 10000., device)?;
+        let neg_inf = Tensor::new(f32::NEG_INFINITY, device)?;
+        let embedding_values = (0..vocab_size * hidden_dim)
+            .map(|_| rng.random::<f32>() - 0.5)
+            .collect::<Vec<_>>();
+        let tok_embeddings = candle_nn::Embedding::new(
+            Tensor::from_vec(embedding_values, (vocab_size, hidden_dim), device)?,
+            hidden_dim,
+        );
+
+        let mut layers = Vec::with_capacity(layer_count);
+        for _ in 0..layer_count {
+            let mlp = Mlp {
+                feed_forward_w1: random_qmatmul(&mut rng, intermediate_dim, hidden_dim, device)?,
+                feed_forward_w2: random_qmatmul(&mut rng, hidden_dim, intermediate_dim, device)?,
+                feed_forward_w3: random_qmatmul(&mut rng, intermediate_dim, hidden_dim, device)?,
+            };
+            layers.push(LayerWeights {
+                attention_wq: random_qmatmul(&mut rng, hidden_dim, hidden_dim, device)?,
+                attention_wk: random_qmatmul(&mut rng, n_kv_head * head_dim, hidden_dim, device)?,
+                attention_wv: random_qmatmul(&mut rng, n_kv_head * head_dim, hidden_dim, device)?,
+                attention_wo: random_qmatmul(&mut rng, hidden_dim, hidden_dim, device)?,
+                attention_norm: random_rms_norm(&mut rng, hidden_dim, device)?,
+                mlp_or_moe: MlpOrMoe::Mlp(mlp),
+                ffn_norm: random_rms_norm(&mut rng, hidden_dim, device)?,
+                n_head,
+                n_kv_head,
+                head_dim,
+                cos: cos.clone(),
+                sin: sin.clone(),
+                neg_inf: neg_inf.clone(),
+                kv_cache: None,
+                span_attn: tracing::span!(tracing::Level::TRACE, "test-attn"),
+                span_rot: tracing::span!(tracing::Level::TRACE, "test-rot"),
+                span_mlp: tracing::span!(tracing::Level::TRACE, "test-mlp"),
+            });
+        }
+
+        Ok(ModelWeights {
+            tok_embeddings,
+            layers,
+            norm: random_rms_norm(&mut rng, hidden_dim, device)?,
+            output: random_qmatmul(&mut rng, vocab_size, hidden_dim, device)?,
+            masks: HashMap::new(),
+            cpu_decode: CpuDecodeScratch::default(),
+            span: tracing::span!(tracing::Level::TRACE, "test-model"),
+            span_output: tracing::span!(tracing::Level::TRACE, "test-output"),
+        })
+    }
+
+    #[test]
+    fn cpu_decode_embedding_row_matches_embedding_forward() -> Result<()> {
+        let device = Device::Cpu;
+        let vocab_size = 5;
+        let hidden_dim = 4;
+        let weights = Tensor::from_vec(
+            (0..vocab_size * hidden_dim)
+                .map(|idx| idx as f32 * 0.25 - 1.0)
+                .collect::<Vec<_>>(),
+            (vocab_size, hidden_dim),
+            &device,
+        )?;
+        let embedding = candle_nn::Embedding::new(weights, hidden_dim);
+        let tokens = Tensor::new(&[3u32], &device)?.unsqueeze(0)?;
+        let expected = embedding.forward(&tokens)?;
+        let mut actual = vec![0f32; hidden_dim];
+        copy_embedding_row_f32(&embedding, 3, &mut actual)?;
+        let actual = Tensor::from_vec(actual, (1, 1, hidden_dim), &device)?;
+        assert_close(&actual, &expected, 0.0)
+    }
+
+    #[test]
+    fn decode_rope_fast_path_matches_generic_rope_i() -> Result<()> {
+        let device = Device::Cpu;
+        let index_pos = 3;
+        let x = sequential_tensor(-1.25, (1, 1, 4, 8), &device)?.transpose(1, 2)?;
+        assert_eq!(x.dims(), [1, 4, 1, 8]);
+
+        let cos = Tensor::from_vec(
+            (0..6 * 4)
+                .map(|idx| 0.25 + idx as f32 * 0.01)
+                .collect::<Vec<_>>(),
+            (6, 4),
+            &device,
+        )?;
+        let sin = Tensor::from_vec(
+            (0..6 * 4)
+                .map(|idx| -0.5 + idx as f32 * 0.02)
+                .collect::<Vec<_>>(),
+            (6, 4),
+            &device,
+        )?;
+
+        let expected = candle_nn::rotary_emb::rope_i(
+            &x.contiguous()?,
+            &cos.narrow(0, index_pos, 1)?,
+            &sin.narrow(0, index_pos, 1)?,
+        )?;
+        let actual =
+            rope_i_decode_f32_cpu(&x, &cos, &sin, index_pos)?.expect("decode rope f32 fast path");
+        assert_close(&actual, &expected, 1e-6)
+    }
+
+    #[test]
+    fn decode_mlp_fastpath_matches_tensor_path() -> Result<()> {
+        let _lock = LLAMA_FASTPATH_ENV_LOCK.lock().unwrap();
+        let _env = LlamaFastpathEnvGuard::set_enabled();
+        let device = Device::Cpu;
+        let hidden_dim = 32;
+        let intermediate_dim = 64;
+        let mut rng = StdRng::seed_from_u64(1618033988749895);
+        let mlp = Mlp {
+            feed_forward_w1: random_qmatmul(&mut rng, intermediate_dim, hidden_dim, &device)?,
+            feed_forward_w2: random_qmatmul(&mut rng, hidden_dim, intermediate_dim, &device)?,
+            feed_forward_w3: random_qmatmul(&mut rng, intermediate_dim, hidden_dim, &device)?,
+        };
+        let input = (0..hidden_dim)
+            .map(|_| rng.random::<f32>() - 0.5)
+            .collect::<Vec<_>>();
+        let input = Tensor::from_vec(input, (1, 1, hidden_dim), &device)?;
+
+        let _guard = decode_fastpath::enter(false);
+        let expected = mlp.forward(&input)?;
+        drop(_guard);
+
+        let _guard = decode_fastpath::enter(true);
+        let actual = mlp.forward(&input)?;
+        assert_close(&actual, &expected, 1e-4)
     }
 
     #[test]
@@ -1185,12 +2606,12 @@ mod tests {
         )?;
         assert_close(
             &cached_k.narrow(2, KV_CACHE_MIN_CAPACITY, 1)?,
-            &decode_k,
+            &decode_k.to_dtype(cached_k.dtype())?,
             0.,
         )?;
         assert_close(
             &cached_v.narrow(2, KV_CACHE_MIN_CAPACITY, 1)?,
-            &decode_v,
+            &decode_v.to_dtype(cached_v.dtype())?,
             0.,
         )?;
         Ok(())
@@ -1219,6 +2640,8 @@ mod tests {
         let (cached_k, cached_v) = cache.as_ref().expect("cache initialized").current()?;
         let q = sequential_tensor(-1.0, (1, 3, 1, 2), &device)?;
         let neg_inf = Tensor::new(f32::NEG_INFINITY, &device)?;
+        let cached_k = cached_k.to_dtype(DType::F32)?;
+        let cached_v = cached_v.to_dtype(DType::F32)?;
 
         let repeated = attention_with_repeat_kv(&q, &cached_k, &cached_v, None, &neg_inf, 3, 1, 2)?;
         let grouped = decode_attention_without_repeat_kv(&q, &cached_k, &cached_v, 3, 1, 2)?;
@@ -1254,6 +2677,95 @@ mod tests {
         let actual = decode_attention_f32_q_f16_kv_cpu(&q, &cached_k, &cached_v, 4, 2, 4)?
             .expect("f16 kv-cache attention fast path");
         assert_close(&actual, &expected, 1e-5)
+    }
+
+    #[test]
+    fn cpu_decode_attention_over_layer_f16_cache_matches_tensor_attention() -> Result<()> {
+        let device = Device::Cpu;
+        let q = sequential_tensor(-0.25, (1, 4, 1, 4), &device)?;
+        let k = sequential_tensor(0.05, (1, 2, 5, 4), &device)?;
+        let v = sequential_tensor(0.2, (1, 2, 5, 4), &device)?;
+        let neg_inf = Tensor::new(f32::NEG_INFINITY, &device)?;
+
+        let mut tensor_cache = None;
+        write_kv_cache(&mut tensor_cache, &k, &v, 0)?;
+        let tensor_cache = tensor_cache.expect("cache initialized");
+        let (cached_k, cached_v) = tensor_cache.current()?;
+        let expected = attention_with_repeat_kv(
+            &q,
+            &cached_k.to_dtype(DType::F32)?,
+            &cached_v.to_dtype(DType::F32)?,
+            None,
+            &neg_inf,
+            4,
+            2,
+            4,
+        )?;
+
+        let mut layer_cache = CpuDecodeLayerKvCache::default();
+        layer_cache.init_from_tensor_cache(&tensor_cache, 5, 2, 4)?;
+        let q_flat = q.flatten_all()?.to_vec1::<f32>()?;
+        let mut scores = Vec::new();
+        let mut actual = vec![0f32; 4 * 4];
+        decode_attention_f32_q_cpu_f16_kv_cache(
+            &q_flat,
+            &layer_cache,
+            4,
+            2,
+            4,
+            &mut scores,
+            &mut actual,
+        )?;
+        let actual = Tensor::from_vec(actual, (1, 4, 1, 4), &device)?;
+        assert_close(&actual, &expected, 1e-5)
+    }
+
+    #[test]
+    fn cpu_decode_executor_matches_tensor_path_on_synthetic_model() -> Result<()> {
+        let device = Device::Cpu;
+        let mut tensor_model = build_synthetic_model(&device)?;
+        let mut decode_model = tensor_model.clone();
+
+        let prompt = Tensor::new(&[1u32, 2, 3], &device)?.unsqueeze(0)?;
+        let _ = tensor_model.forward_tensor(&prompt, 0, 3)?;
+        let _ = decode_model.forward(&prompt, 0)?;
+
+        for (step, token) in [4u32, 5, 6].into_iter().enumerate() {
+            let index_pos = 3 + step;
+            let input = Tensor::new(&[token], &device)?.unsqueeze(0)?;
+            let expected = tensor_model.forward_tensor(&input, index_pos, 1)?;
+            let actual = decode_model.forward(&input, index_pos)?;
+            assert_close(&actual, &expected, 2e-3)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_decode_executor_into_matches_tensor_path_on_synthetic_model() -> Result<()> {
+        let device = Device::Cpu;
+        let mut tensor_model = build_synthetic_model(&device)?;
+        let mut decode_model = tensor_model.clone();
+
+        let prompt = Tensor::new(&[1u32, 2, 3], &device)?.unsqueeze(0)?;
+        let _ = tensor_model.forward_tensor(&prompt, 0, 3)?;
+        let _ = decode_model.forward(&prompt, 0)?;
+
+        let mut logits = Vec::new();
+        for (step, token) in [4u32, 5, 6].into_iter().enumerate() {
+            let index_pos = 3 + step;
+            let input = Tensor::new(&[token], &device)?.unsqueeze(0)?;
+            let expected = tensor_model.forward_tensor(&input, index_pos, 1)?;
+            let used_no_copy =
+                decode_model.forward_decode_token_into(token, index_pos, &mut logits)?;
+            assert!(used_no_copy);
+            let actual = Tensor::from_vec(
+                logits.clone(),
+                expected.dims2()?,
+                &device,
+            )?;
+            assert_close(&actual, &expected, 2e-3)?;
+        }
+        Ok(())
     }
 
     // ── Mask shape tests ──────────────────────────────────────────────────────
