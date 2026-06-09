@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use crate::quantized_nn::RmsNorm;
 use candle::quantized::{ggml_file, gguf_file};
 use candle::quantized::{GgmlDType, QTensor};
-use candle::{DType, Device, IndexOp, Result, Tensor};
+use candle::{CpuStorage, DType, Device, IndexOp, Result, Storage, Tensor};
 use candle_nn::{Embedding, Module};
 
 pub const MAX_SEQ_LEN: usize = 4096;
@@ -298,8 +298,9 @@ struct KvCache {
 impl KvCache {
     fn new(k: &Tensor, v: &Tensor, capacity: usize) -> Result<Self> {
         let (b_sz, n_kv_head, _seq_len, head_dim) = validate_kv_tensors(k, v)?;
-        let k = Tensor::zeros((b_sz, n_kv_head, capacity, head_dim), k.dtype(), k.device())?;
-        let v = Tensor::zeros((b_sz, n_kv_head, capacity, head_dim), v.dtype(), v.device())?;
+        let dtype = kv_cache_dtype(k);
+        let k = Tensor::zeros((b_sz, n_kv_head, capacity, head_dim), dtype, k.device())?;
+        let v = Tensor::zeros((b_sz, n_kv_head, capacity, head_dim), dtype, v.device())?;
         Ok(Self { k, v, len: 0 })
     }
 
@@ -316,6 +317,7 @@ impl KvCache {
 
     fn matches(&self, k: &Tensor, v: &Tensor) -> Result<bool> {
         let (b_sz, n_kv_head, _seq_len, head_dim) = validate_kv_tensors(k, v)?;
+        let cache_dtype = kv_cache_dtype(k);
         let k_dims = self.k.dims();
         let v_dims = self.v.dims();
         Ok(k_dims.len() == 4
@@ -327,8 +329,8 @@ impl KvCache {
             && v_dims[1] == n_kv_head
             && v_dims[2] == k_dims[2]
             && v_dims[3] == head_dim
-            && self.k.dtype() == k.dtype()
-            && self.v.dtype() == v.dtype()
+            && self.k.dtype() == cache_dtype
+            && self.v.dtype() == cache_dtype
             && self.k.device().location() == k.device().location()
             && self.v.device().location() == v.device().location())
     }
@@ -386,6 +388,22 @@ fn validate_kv_tensors(k: &Tensor, v: &Tensor) -> Result<(usize, usize, usize, u
         )
     }
     Ok((b_sz, n_kv_head, seq_len, head_dim))
+}
+
+fn cpu_f16_kv_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("CANDLE_CPU_F16_KV_CACHE") {
+        Ok(value) => !value.is_empty() && value != "0",
+        Err(_) => false,
+    })
+}
+
+fn kv_cache_dtype(k: &Tensor) -> DType {
+    if cpu_f16_kv_cache_enabled() && k.device().is_cpu() && k.dtype() == DType::F32 {
+        DType::F16
+    } else {
+        k.dtype()
+    }
 }
 
 fn next_kv_cache_capacity(current: usize, required: usize) -> usize {
@@ -449,8 +467,9 @@ fn write_kv_cache(
         .as_mut()
         .expect("kv-cache initialized before append");
     cache.len = index_pos;
-    let k = k.contiguous()?;
-    let v = v.contiguous()?;
+    let cache_dtype = cache.k.dtype();
+    let k = k.contiguous()?.to_dtype(cache_dtype)?;
+    let v = v.contiguous()?.to_dtype(cache_dtype)?;
     cache.k.slice_set(&k, 2, index_pos)?;
     cache.v.slice_set(&v, 2, index_pos)?;
     cache.len = required_len;
@@ -536,6 +555,120 @@ fn decode_attention_without_repeat_kv(
     Tensor::cat(&ys, 1)
 }
 
+fn decode_attention_f32_q_f16_kv_cpu(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+) -> Result<Option<Tensor>> {
+    if !q.device().is_cpu()
+        || !k.device().is_cpu()
+        || !v.device().is_cpu()
+        || q.dtype() != DType::F32
+        || k.dtype() != DType::F16
+        || v.dtype() != DType::F16
+    {
+        return Ok(None);
+    }
+
+    let (b_sz, q_heads, seq_len, q_head_dim) = q.dims4()?;
+    let (k_b_sz, kv_heads, kv_len, k_head_dim) = k.dims4()?;
+    let v_dims = v.dims4()?;
+    if b_sz != 1
+        || k_b_sz != b_sz
+        || seq_len != 1
+        || q_heads != n_head
+        || kv_heads != n_kv_head
+        || q_head_dim != head_dim
+        || k_head_dim != head_dim
+        || v_dims != (b_sz, n_kv_head, kv_len, head_dim)
+        || n_kv_head == 0
+        || n_head % n_kv_head != 0
+    {
+        return Ok(None);
+    }
+
+    let (q_storage, q_layout) = q.storage_and_layout();
+    let q_data = match &*q_storage {
+        Storage::Cpu(CpuStorage::F32(data)) => data.as_slice(),
+        _ => return Ok(None),
+    };
+    let (k_storage, k_layout) = k.storage_and_layout();
+    let k_data = match &*k_storage {
+        Storage::Cpu(CpuStorage::F16(data)) => data.as_slice(),
+        _ => return Ok(None),
+    };
+    let (v_storage, v_layout) = v.storage_and_layout();
+    let v_data = match &*v_storage {
+        Storage::Cpu(CpuStorage::F16(data)) => data.as_slice(),
+        _ => return Ok(None),
+    };
+
+    let q_stride = q_layout.stride();
+    let k_stride = k_layout.stride();
+    let v_stride = v_layout.stride();
+    if q_stride.len() != 4 || k_stride.len() != 4 || v_stride.len() != 4 {
+        return Ok(None);
+    }
+
+    let q_start = q_layout.start_offset();
+    let k_start = k_layout.start_offset();
+    let v_start = v_layout.start_offset();
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let n_rep = n_head / n_kv_head;
+    let mut scores = vec![0f32; kv_len];
+    let mut out = vec![0f32; n_head * head_dim];
+
+    for q_head in 0..n_head {
+        let kv_head = q_head / n_rep;
+        let q_base = q_start + q_head * q_stride[1];
+        let k_head_base = k_start + kv_head * k_stride[1];
+        let v_head_base = v_start + kv_head * v_stride[1];
+
+        let mut max_score = f32::NEG_INFINITY;
+        for (pos, score) in scores.iter_mut().enumerate() {
+            let k_base = k_head_base + pos * k_stride[2];
+            let mut dot = 0f32;
+            for dim in 0..head_dim {
+                let qv = q_data[q_base + dim * q_stride[3]];
+                let kv = k_data[k_base + dim * k_stride[3]].to_f32();
+                dot += qv * kv;
+            }
+            let scaled = dot * scale;
+            *score = scaled;
+            max_score = max_score.max(scaled);
+        }
+
+        let mut denom = 0f32;
+        for score in scores.iter_mut() {
+            *score = (*score - max_score).exp();
+            denom += *score;
+        }
+        if denom == 0.0 {
+            continue;
+        }
+
+        let out_base = q_head * head_dim;
+        for (pos, &score) in scores.iter().enumerate() {
+            let weight = score / denom;
+            let v_base = v_head_base + pos * v_stride[2];
+            for dim in 0..head_dim {
+                out[out_base + dim] += weight * v_data[v_base + dim * v_stride[3]].to_f32();
+            }
+        }
+    }
+
+    Ok(Some(Tensor::from_storage(
+        Storage::Cpu(CpuStorage::F32(out)),
+        (b_sz, n_head, seq_len, head_dim),
+        candle::op::BackpropOp::none(),
+        false,
+    )))
+}
+
+
 impl LayerWeights {
     fn apply_rotary_emb(&self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
         let _enter = self.span_rot.enter();
@@ -591,6 +724,23 @@ impl LayerWeights {
         };
 
         let y = decode_profile::record("attention_core", || {
+            if q.device().is_cpu() && b_sz == 1 && seq_len == 1 {
+                if let Some(y) = decode_attention_f32_q_f16_kv_cpu(
+                    &q,
+                    &k,
+                    &v,
+                    self.n_head,
+                    self.n_kv_head,
+                    self.head_dim,
+                )? {
+                    return Ok(y);
+                }
+            }
+            let (k, v) = if k.dtype() != q.dtype() || v.dtype() != q.dtype() {
+                (k.to_dtype(q.dtype())?, v.to_dtype(q.dtype())?)
+            } else {
+                (k, v)
+            };
             if q.device().is_metal() && seq_len == 1 {
                 // SDPA will do MQA for us
                 candle_nn::ops::sdpa(
@@ -942,11 +1092,11 @@ impl ModelWeights {
 #[cfg(test)]
 mod tests {
     use super::{
-        attention_with_repeat_kv, decode_attention_without_repeat_kv, write_kv_cache,
-        KV_CACHE_MIN_CAPACITY,
+        attention_with_repeat_kv, decode_attention_f32_q_f16_kv_cpu,
+        decode_attention_without_repeat_kv, write_kv_cache, KV_CACHE_MIN_CAPACITY,
     };
     use crate::utils::build_causal_mask;
-    use candle::{Device, Result, Tensor};
+    use candle::{DType, Device, Result, Tensor};
 
     fn sequential_tensor(
         start: f32,
@@ -1073,6 +1223,37 @@ mod tests {
         let repeated = attention_with_repeat_kv(&q, &cached_k, &cached_v, None, &neg_inf, 3, 1, 2)?;
         let grouped = decode_attention_without_repeat_kv(&q, &cached_k, &cached_v, 3, 1, 2)?;
         assert_close(&grouped, &repeated, 1e-5)
+    }
+
+    #[test]
+    fn decode_f16_kv_cache_attention_matches_f32_attention() -> Result<()> {
+        let device = Device::Cpu;
+        let q = sequential_tensor(-0.25, (1, 4, 1, 4), &device)?;
+        let k = sequential_tensor(0.05, (1, 2, 5, 4), &device)?;
+        let v = sequential_tensor(0.2, (1, 2, 5, 4), &device)?;
+        let neg_inf = Tensor::new(f32::NEG_INFINITY, &device)?;
+
+        let mut cache = None;
+        write_kv_cache(
+            &mut cache,
+            &k.to_dtype(DType::F16)?,
+            &v.to_dtype(DType::F16)?,
+            0,
+        )?;
+        let (cached_k, cached_v) = cache.as_ref().expect("cache initialized").current()?;
+        let expected = attention_with_repeat_kv(
+            &q,
+            &cached_k.to_dtype(DType::F32)?,
+            &cached_v.to_dtype(DType::F32)?,
+            None,
+            &neg_inf,
+            4,
+            2,
+            4,
+        )?;
+        let actual = decode_attention_f32_q_f16_kv_cpu(&q, &cached_k, &cached_v, 4, 2, 4)?
+            .expect("f16 kv-cache attention fast path");
+        assert_close(&actual, &expected, 1e-5)
     }
 
     // ── Mask shape tests ──────────────────────────────────────────────────────
