@@ -315,6 +315,18 @@ impl QStorage {
             }
         }
     }
+
+    /// Release the underlying quantized blocks of a CPU-resident QStorage.
+    /// After this call, dispatch paths that read self.data() or invoke
+    /// matmul_t on the original storage will see an empty buffer, so the
+    /// caller must guarantee no such path is reachable (e.g. a repacked
+    /// copy now owns every consumer). No-op for Metal / Cuda variants.
+    #[doc(hidden)]
+    pub fn release_blocks(&mut self) {
+        if let QStorage::Cpu(storage) = self {
+            storage.release_blocks();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -474,6 +486,14 @@ pub trait QuantizedType: Send + Sync {
         block_count: usize,
         dst: &mut [f32],
     ) -> Result<()>;
+    /// Drop the underlying quantized blocks, leaving the storage empty.
+    /// Used to release the original Q-blocks once a faster repacked
+    /// representation owns every dispatch path. After release, all
+    /// dispatch methods that read from the original blocks
+    /// (matmul_t, matmul_t_f16, dequantize, as_ptr) will return
+    /// uninitialized/zero-sized results; callers must ensure no such
+    /// path is reachable before invoking.
+    fn release_blocks(&mut self);
     fn storage_size_in_bytes(&self) -> usize;
     fn as_ptr(&self) -> *const u8;
     fn block_size(&self) -> usize;
@@ -546,6 +566,11 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         }
         T::to_float(&self.as_slice()[block_start..end], dst);
         Ok(())
+    }
+
+    fn release_blocks(&mut self) {
+        self.clear();
+        self.shrink_to_fit();
     }
 
     fn storage_size_in_bytes(&self) -> usize {
@@ -628,6 +653,20 @@ impl QTensor {
             {
                 qtensor.repacked_q6k_x8 = q6k_repack::RepackedQ6Kx8::maybe_from_qtensor(&qtensor)?
                     .map(std::sync::Arc::new);
+            }
+            // Drop the original Q-blocks once a repack covers every dispatch
+            // path. forward_f32_slice_into prefers the repacks unconditionally,
+            // and only falls through to self.storage when no repack matched.
+            // If any repack slot is populated, the originals are dead weight
+            // (~half the model size for Q4_K-heavy models like Llama 3.2 3B
+            // Q4_K_M). Opt out with CANDLE_KEEP_QSTORAGE=1 if a downstream
+            // caller needs full-tensor dequantize() or raw data().
+            if std::env::var_os("CANDLE_KEEP_QSTORAGE").is_none()
+                && (qtensor.repacked_q4k_mlp.is_some()
+                    || qtensor.repacked_q4k_x8.is_some()
+                    || qtensor.repacked_q6k_x8.is_some())
+            {
+                qtensor.storage.release_blocks();
             }
             Ok(qtensor)
         }
