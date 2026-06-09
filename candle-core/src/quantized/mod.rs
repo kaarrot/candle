@@ -250,6 +250,18 @@ impl QStorage {
             }
         }
     }
+
+    /// Release the underlying quantized blocks of a CPU-resident QStorage.
+    /// After this call, dispatch paths that read self.data() or invoke
+    /// matmul_t on the original storage will see an empty buffer, so the
+    /// caller must guarantee no such path is reachable (e.g. a repacked
+    /// copy now owns every consumer). No-op for Metal / Cuda variants.
+    #[doc(hidden)]
+    pub fn release_blocks(&mut self) {
+        if let QStorage::Cpu(storage) = self {
+            storage.release_blocks();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -401,6 +413,14 @@ pub trait QuantizedType: Send + Sync {
     fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()>;
     fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()>;
     fn dequantize(&self, elem_count: usize) -> Result<CpuStorage>;
+    /// Drop the underlying quantized blocks, leaving the storage empty.
+    /// Used to release the original Q-blocks once a faster repacked
+    /// representation owns every dispatch path. After release, all
+    /// dispatch methods that read from the original blocks
+    /// (matmul_t, matmul_t_f16, dequantize, as_ptr) will return
+    /// uninitialized/zero-sized results; callers must ensure no such
+    /// path is reachable before invoking.
+    fn release_blocks(&mut self);
     fn storage_size_in_bytes(&self) -> usize;
     fn as_ptr(&self) -> *const u8;
     fn block_size(&self) -> usize;
@@ -443,6 +463,11 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         let mut ys = vec![0.0f32; elem_count];
         T::to_float(self.as_slice(), &mut ys);
         Ok(CpuStorage::F32(ys))
+    }
+
+    fn release_blocks(&mut self) {
+        self.clear();
+        self.shrink_to_fit();
     }
 
     fn storage_size_in_bytes(&self) -> usize {
