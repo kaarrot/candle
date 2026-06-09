@@ -229,6 +229,20 @@ impl QStorage {
         }
     }
 
+    fn dequantize_blocks_into(
+        &self,
+        block_start: usize,
+        block_count: usize,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            QStorage::Cpu(storage) => {
+                storage.dequantize_blocks_into(block_start, block_count, dst)
+            }
+            _ => crate::bail!("dequantize_blocks_into only supported for CPU storage"),
+        }
+    }
+
     fn data(&self) -> Result<Cow<'_, [u8]>> {
         match self {
             QStorage::Cpu(storage) => {
@@ -401,6 +415,14 @@ pub trait QuantizedType: Send + Sync {
     fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()>;
     fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()>;
     fn dequantize(&self, elem_count: usize) -> Result<CpuStorage>;
+    /// Dequantize a contiguous range of blocks into a caller-provided f32
+    /// slice. `dst.len()` must equal `block_count * block_size()`.
+    fn dequantize_blocks_into(
+        &self,
+        block_start: usize,
+        block_count: usize,
+        dst: &mut [f32],
+    ) -> Result<()>;
     fn storage_size_in_bytes(&self) -> usize;
     fn as_ptr(&self) -> *const u8;
     fn block_size(&self) -> usize;
@@ -443,6 +465,36 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         let mut ys = vec![0.0f32; elem_count];
         T::to_float(self.as_slice(), &mut ys);
         Ok(CpuStorage::F32(ys))
+    }
+
+    fn dequantize_blocks_into(
+        &self,
+        block_start: usize,
+        block_count: usize,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        let expected = block_count.checked_mul(T::BLCK_SIZE).ok_or_else(|| {
+            crate::Error::Msg("block count overflow in dequantize_blocks_into".to_string())
+        })?;
+        if dst.len() != expected {
+            crate::bail!(
+                "dst length {} mismatched with {} blocks * {} elems",
+                dst.len(),
+                block_count,
+                T::BLCK_SIZE
+            )
+        }
+        let end = block_start.checked_add(block_count).ok_or_else(|| {
+            crate::Error::Msg("block range overflow in dequantize_blocks_into".to_string())
+        })?;
+        if end > self.len() {
+            crate::bail!(
+                "block range {block_start}..{end} out of bounds for {} blocks",
+                self.len()
+            )
+        }
+        T::to_float(&self.as_slice()[block_start..end], dst);
+        Ok(())
     }
 
     fn storage_size_in_bytes(&self) -> usize {
@@ -621,6 +673,32 @@ impl QTensor {
 
     pub fn shape(&self) -> &Shape {
         &self.shape
+    }
+
+    /// Dequantize a single row of a 2D quantized tensor into `dst`. The row's
+    /// width (the tensor's last dimension) must be a multiple of the dtype's
+    /// block size and equal `dst.len()`. Lets callers (e.g. embedding lookup)
+    /// avoid materialising the full dequantized matrix.
+    pub fn dequantize_row_into_f32(&self, row: usize, dst: &mut [f32]) -> Result<()> {
+        let (vocab_size, row_width) = self.shape.dims2()?;
+        if row >= vocab_size {
+            crate::bail!("row {row} out of bounds for {vocab_size} rows")
+        }
+        if dst.len() != row_width {
+            crate::bail!(
+                "dst length {} mismatched with row width {row_width}",
+                dst.len()
+            )
+        }
+        let block_size = self.dtype().block_size();
+        if !row_width.is_multiple_of(block_size) {
+            crate::bail!(
+                "row width {row_width} is not a multiple of block size {block_size}"
+            )
+        }
+        let blocks_per_row = row_width / block_size;
+        self.storage
+            .dequantize_blocks_into(row * blocks_per_row, blocks_per_row, dst)
     }
 
     pub fn dequantize(&self, device: &Device) -> Result<Tensor> {
