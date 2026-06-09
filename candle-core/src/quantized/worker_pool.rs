@@ -7,8 +7,9 @@
 //! workers spinning on a per-worker epoch atomic, so the submitter just writes
 //! a job pointer, bumps the epoch, and joins on a per-worker done counter.
 //!
-//! Opt in with `CANDLE_MATVEC_POOL=1`. Thread count comes from
-//! `CANDLE_MATVEC_THREADS` (or falls back to `RAYON_NUM_THREADS`, then 4).
+//! Enabled by default; opt out with `CANDLE_DISABLE_MATVEC_POOL=1`. Thread
+//! count comes from `CANDLE_MATVEC_THREADS` (or falls back to
+//! `RAYON_NUM_THREADS`, then 4).
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -93,7 +94,8 @@ impl MatVecPool {
 
     pub(super) fn global() -> Option<&'static MatVecPool> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ENABLED.get_or_init(|| std::env::var_os("CANDLE_MATVEC_POOL").is_some());
+        let enabled =
+            *ENABLED.get_or_init(|| std::env::var_os("CANDLE_DISABLE_MATVEC_POOL").is_none());
         if !enabled {
             return None;
         }
