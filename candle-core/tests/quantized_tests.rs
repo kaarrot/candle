@@ -1324,6 +1324,316 @@ fn quantized_matmul_q4k() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q4k_repacked_x8_matches_existing_kernel() -> Result<()> {
+    use k_quants::BlockQ4K;
+
+    let cpu = &Device::Cpu;
+    let (m, k, n) = (3, 512, 16);
+    let (lhs, rhs, _mm) = get_random_tensors(m, k, n, cpu)?;
+
+    let lhs_flat = lhs.flatten_all()?.to_vec1::<f32>()?;
+    let rhs_flat = rhs.flatten_all()?.to_vec1::<f32>()?;
+    let mut rhs_q4k = vec![BlockQ4K::zeros(); n * k / BlockQ4K::BLCK_SIZE];
+    BlockQ4K::from_float(&rhs_flat, &mut rhs_q4k);
+
+    let mut expected = vec![0f32; m * n];
+    k_quants::matmul((m, k, n), &lhs_flat, &rhs_q4k, &mut expected)?;
+
+    let rhs = quantized::QTensor::quantize(&rhs, GgmlDType::Q4K)?;
+    let rhs = quantized::QMatMul::from_qtensor(rhs)?;
+    let actual = rhs.forward(&lhs)?.flatten_all()?.to_vec1::<f32>()?;
+
+    let max_abs_diff = expected
+        .iter()
+        .zip(actual.iter())
+        .map(|(expected, actual)| (expected - actual).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        max_abs_diff <= 1e-4,
+        "repacked Q4_K matmul differed from existing kernel by {max_abs_diff}"
+    );
+
+    Ok(())
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q4k_repacked_x8_decode_row_matches_existing_kernel() -> Result<()> {
+    use k_quants::BlockQ4K;
+
+    let cpu = &Device::Cpu;
+    let (m, k, n) = (1, 512, 3072);
+    let (lhs, rhs, _mm) = get_random_tensors(m, k, n, cpu)?;
+
+    let lhs_flat = lhs.flatten_all()?.to_vec1::<f32>()?;
+    let rhs_flat = rhs.flatten_all()?.to_vec1::<f32>()?;
+    let mut rhs_q4k = vec![BlockQ4K::zeros(); n * k / BlockQ4K::BLCK_SIZE];
+    BlockQ4K::from_float(&rhs_flat, &mut rhs_q4k);
+
+    let mut expected = vec![0f32; m * n];
+    k_quants::matmul((m, k, n), &lhs_flat, &rhs_q4k, &mut expected)?;
+
+    let rhs = quantized::QTensor::quantize(&rhs, GgmlDType::Q4K)?;
+    let rhs = quantized::QMatMul::from_qtensor(rhs)?;
+    let actual = rhs.forward(&lhs)?.flatten_all()?.to_vec1::<f32>()?;
+
+    let max_abs_diff = expected
+        .iter()
+        .zip(actual.iter())
+        .map(|(expected, actual)| (expected - actual).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        max_abs_diff <= 1e-4,
+        "decode-row repacked Q4_K matmul differed from existing kernel by {max_abs_diff}"
+    );
+
+    Ok(())
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q4k_repacked_x8_repeated_decode_calls_match_existing_kernel() -> Result<()> {
+    use k_quants::BlockQ4K;
+
+    let cpu = &Device::Cpu;
+    let (m, k, n) = (1, 512, 16);
+    let mut rng = StdRng::seed_from_u64(2718281828459045);
+    let rhs_values = (0..n * k)
+        .map(|_| rng.random::<f32>() - 0.5)
+        .collect::<Vec<_>>();
+    let rhs = Tensor::from_vec(rhs_values.clone(), (n, k), cpu)?;
+
+    let mut rhs_q4k = vec![BlockQ4K::zeros(); n * k / BlockQ4K::BLCK_SIZE];
+    BlockQ4K::from_float(&rhs_values, &mut rhs_q4k);
+
+    let rhs = quantized::QTensor::quantize(&rhs, GgmlDType::Q4K)?;
+    let rhs = quantized::QMatMul::from_qtensor(rhs)?;
+
+    for call_idx in 0..4 {
+        let mut lhs_values = (0..k)
+            .map(|_| rng.random::<f32>() - 0.5)
+            .collect::<Vec<_>>();
+        if call_idx == 1 {
+            lhs_values[..k_quants::QK_K].fill(0.0);
+        } else if call_idx == 2 {
+            lhs_values[k_quants::QK_K..].fill(0.0);
+        }
+        let lhs = Tensor::from_vec(lhs_values.clone(), (m, k), cpu)?;
+
+        let mut expected = vec![0f32; m * n];
+        k_quants::matmul((m, k, n), &lhs_values, &rhs_q4k, &mut expected)?;
+        let actual = rhs.forward(&lhs)?.flatten_all()?.to_vec1::<f32>()?;
+
+        let max_abs_diff = expected
+            .iter()
+            .zip(actual.iter())
+            .map(|(expected, actual)| (expected - actual).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_abs_diff <= 1e-4,
+            "repeated decode call {call_idx} differed from existing kernel by {max_abs_diff}"
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+static Q4K_MLP_REPACK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+struct Q4KMlpRepackEnvGuard {
+    old_force: Option<std::ffi::OsString>,
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+impl Q4KMlpRepackEnvGuard {
+    fn set(enabled: bool) -> Self {
+        let old_force = std::env::var_os("CANDLE_FORCE_Q4K_MLP_REPACK");
+        if enabled {
+            std::env::set_var("CANDLE_FORCE_Q4K_MLP_REPACK", "1");
+        } else {
+            std::env::remove_var("CANDLE_FORCE_Q4K_MLP_REPACK");
+        }
+        Self { old_force }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+impl Drop for Q4KMlpRepackEnvGuard {
+    fn drop(&mut self) {
+        if let Some(old) = self.old_force.as_ref() {
+            std::env::set_var("CANDLE_FORCE_Q4K_MLP_REPACK", old);
+        } else {
+            std::env::remove_var("CANDLE_FORCE_Q4K_MLP_REPACK");
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+fn with_q4k_mlp_repack_env(enabled: bool, f: impl FnOnce() -> Result<()>) -> Result<()> {
+    let _lock = Q4K_MLP_REPACK_ENV_LOCK.lock().unwrap();
+    let _env = Q4KMlpRepackEnvGuard::set(enabled);
+    f()
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+fn assert_q4k_mlp_matmul_matches_existing_kernel(
+    m: usize,
+    k: usize,
+    n: usize,
+    tolerance: f32,
+) -> Result<()> {
+    use k_quants::BlockQ4K;
+
+    let cpu = &Device::Cpu;
+    let (lhs, rhs, _mm) = get_random_tensors(m, k, n, cpu)?;
+
+    let lhs_flat = lhs.flatten_all()?.to_vec1::<f32>()?;
+    let rhs_flat = rhs.flatten_all()?.to_vec1::<f32>()?;
+    let mut rhs_q4k = vec![BlockQ4K::zeros(); n * k / BlockQ4K::BLCK_SIZE];
+    BlockQ4K::from_float(&rhs_flat, &mut rhs_q4k);
+
+    let mut expected = vec![0f32; m * n];
+    k_quants::matmul((m, k, n), &lhs_flat, &rhs_q4k, &mut expected)?;
+
+    let rhs = quantized::QTensor::quantize(&rhs, GgmlDType::Q4K)?;
+    let rhs = quantized::QMatMul::from_qtensor(rhs)?;
+    let actual = rhs.forward(&lhs)?.flatten_all()?.to_vec1::<f32>()?;
+
+    let max_abs_diff = expected
+        .iter()
+        .zip(actual.iter())
+        .map(|(expected, actual)| (expected - actual).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        max_abs_diff <= tolerance,
+        "Q4_K MLP repack for ({m}, {k}, {n}) differed from existing kernel by {max_abs_diff}"
+    );
+
+    Ok(())
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q4k_mlp_repacked_x16_decode_row_matches_existing_kernel() -> Result<()> {
+    with_q4k_mlp_repack_env(true, || {
+        assert_q4k_mlp_matmul_matches_existing_kernel(1, 512, 16, 1e-4)
+    })
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q4k_mlp_repacked_x16_repeated_decode_calls_match_existing_kernel() -> Result<()>
+{
+    use k_quants::BlockQ4K;
+
+    with_q4k_mlp_repack_env(true, || {
+        let cpu = &Device::Cpu;
+        let (m, k, n) = (1, 512, 16);
+        let mut rng = StdRng::seed_from_u64(1618033988749894);
+        let rhs_values = (0..n * k)
+            .map(|_| rng.random::<f32>() - 0.5)
+            .collect::<Vec<_>>();
+        let rhs = Tensor::from_vec(rhs_values.clone(), (n, k), cpu)?;
+
+        let mut rhs_q4k = vec![BlockQ4K::zeros(); n * k / BlockQ4K::BLCK_SIZE];
+        BlockQ4K::from_float(&rhs_values, &mut rhs_q4k);
+
+        let rhs = quantized::QTensor::quantize(&rhs, GgmlDType::Q4K)?;
+        let rhs = quantized::QMatMul::from_qtensor(rhs)?;
+
+        for call_idx in 0..4 {
+            let mut lhs_values = (0..k)
+                .map(|_| rng.random::<f32>() - 0.5)
+                .collect::<Vec<_>>();
+            if call_idx == 1 {
+                lhs_values[..k_quants::QK_K].fill(0.0);
+            } else if call_idx == 2 {
+                lhs_values[k_quants::QK_K..].fill(0.0);
+            }
+            let lhs = Tensor::from_vec(lhs_values.clone(), (m, k), cpu)?;
+
+            let mut expected = vec![0f32; m * n];
+            k_quants::matmul((m, k, n), &lhs_values, &rhs_q4k, &mut expected)?;
+            let actual = rhs.forward(&lhs)?.flatten_all()?.to_vec1::<f32>()?;
+
+            let max_abs_diff = expected
+                .iter()
+                .zip(actual.iter())
+                .map(|(expected, actual)| (expected - actual).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max_abs_diff <= 1e-4,
+                "repeated Q4_K MLP decode call {call_idx} differed from existing kernel by {max_abs_diff}"
+            );
+        }
+
+        Ok(())
+    })
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q4k_mlp_repacked_x16_fallback_cases_match_existing_kernel() -> Result<()> {
+    with_q4k_mlp_repack_env(true, || {
+        assert_q4k_mlp_matmul_matches_existing_kernel(2, 512, 16, 1e-4)
+    })?;
+    with_q4k_mlp_repack_env(true, || {
+        assert_q4k_mlp_matmul_matches_existing_kernel(1, 512, 10, 1e-4)
+    })
+}
+
 #[test]
 fn quantized_matmul_q5k() -> Result<()> {
     use k_quants::BlockQ5K;
@@ -1351,6 +1661,240 @@ fn quantized_matmul_q5k() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+static Q6K_REPACK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+struct Q6KRepackEnvGuard {
+    old_force: Option<std::ffi::OsString>,
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+impl Q6KRepackEnvGuard {
+    fn set(enabled: bool) -> Self {
+        let old_force = std::env::var_os("CANDLE_FORCE_Q6K_REPACK");
+        if enabled {
+            std::env::set_var("CANDLE_FORCE_Q6K_REPACK", "1");
+        } else {
+            std::env::remove_var("CANDLE_FORCE_Q6K_REPACK");
+        }
+        Self { old_force }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+impl Drop for Q6KRepackEnvGuard {
+    fn drop(&mut self) {
+        if let Some(old) = self.old_force.as_ref() {
+            std::env::set_var("CANDLE_FORCE_Q6K_REPACK", old);
+        } else {
+            std::env::remove_var("CANDLE_FORCE_Q6K_REPACK");
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+fn with_q6k_repack_env(enabled: bool, f: impl FnOnce() -> Result<()>) -> Result<()> {
+    let _lock = Q6K_REPACK_ENV_LOCK.lock().unwrap();
+    let _env = Q6KRepackEnvGuard::set(enabled);
+    f()
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+fn assert_q6k_matmul_matches_existing_kernel(
+    m: usize,
+    k: usize,
+    n: usize,
+    tolerance: f32,
+) -> Result<()> {
+    use k_quants::BlockQ6K;
+
+    let cpu = &Device::Cpu;
+    let (lhs, rhs, _mm) = get_random_tensors(m, k, n, cpu)?;
+
+    let lhs_flat = lhs.flatten_all()?.to_vec1::<f32>()?;
+    let rhs_flat = rhs.flatten_all()?.to_vec1::<f32>()?;
+    let mut rhs_q6k = vec![BlockQ6K::zeros(); n * k / BlockQ6K::BLCK_SIZE];
+    BlockQ6K::from_float(&rhs_flat, &mut rhs_q6k);
+
+    let mut expected = vec![0f32; m * n];
+    k_quants::matmul((m, k, n), &lhs_flat, &rhs_q6k, &mut expected)?;
+
+    let rhs = quantized::QTensor::quantize(&rhs, GgmlDType::Q6K)?;
+    let rhs = quantized::QMatMul::from_qtensor(rhs)?;
+    let actual = rhs.forward(&lhs)?.flatten_all()?.to_vec1::<f32>()?;
+
+    let max_abs_diff = expected
+        .iter()
+        .zip(actual.iter())
+        .map(|(expected, actual)| (expected - actual).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        max_abs_diff <= tolerance,
+        "repacked Q6_K matmul for ({m}, {k}, {n}) differed from existing kernel by {max_abs_diff}"
+    );
+
+    Ok(())
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q6k_repacked_x8_decode_row_matches_existing_kernel() -> Result<()> {
+    with_q6k_repack_env(true, || {
+        assert_q6k_matmul_matches_existing_kernel(1, 512, 16, 1e-4)
+    })
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q6k_repacked_x8_output_like_shape_matches_existing_kernel() -> Result<()> {
+    with_q6k_repack_env(true, || {
+        assert_q6k_matmul_matches_existing_kernel(1, 3072, 1024, 5e-4)
+    })
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q6k_repacked_x8_ffn_down_like_shape_matches_existing_kernel() -> Result<()> {
+    with_q6k_repack_env(true, || {
+        assert_q6k_matmul_matches_existing_kernel(1, 8192, 256, 1e-3)
+    })
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q6k_repacked_x8_repeated_decode_calls_match_existing_kernel() -> Result<()> {
+    use k_quants::BlockQ6K;
+
+    with_q6k_repack_env(true, || {
+        let cpu = &Device::Cpu;
+        let (m, k, n) = (1, 512, 16);
+        let mut rng = StdRng::seed_from_u64(1414213562373095);
+        let rhs_values = (0..n * k)
+            .map(|_| rng.random::<f32>() - 0.5)
+            .collect::<Vec<_>>();
+        let rhs = Tensor::from_vec(rhs_values.clone(), (n, k), cpu)?;
+
+        let mut rhs_q6k = vec![BlockQ6K::zeros(); n * k / BlockQ6K::BLCK_SIZE];
+        BlockQ6K::from_float(&rhs_values, &mut rhs_q6k);
+
+        let rhs = quantized::QTensor::quantize(&rhs, GgmlDType::Q6K)?;
+        let rhs = quantized::QMatMul::from_qtensor(rhs)?;
+
+        for call_idx in 0..4 {
+            let mut lhs_values = (0..k)
+                .map(|_| rng.random::<f32>() - 0.5)
+                .collect::<Vec<_>>();
+            if call_idx == 1 {
+                lhs_values[..k_quants::QK_K].fill(0.0);
+            } else if call_idx == 2 {
+                lhs_values[k_quants::QK_K..].fill(0.0);
+            }
+            let lhs = Tensor::from_vec(lhs_values.clone(), (m, k), cpu)?;
+
+            let mut expected = vec![0f32; m * n];
+            k_quants::matmul((m, k, n), &lhs_values, &rhs_q6k, &mut expected)?;
+            let actual = rhs.forward(&lhs)?.flatten_all()?.to_vec1::<f32>()?;
+
+            let max_abs_diff = expected
+                .iter()
+                .zip(actual.iter())
+                .map(|(expected, actual)| (expected - actual).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max_abs_diff <= 1e-4,
+                "repeated Q6_K decode call {call_idx} differed from existing kernel by {max_abs_diff}"
+            );
+        }
+
+        Ok(())
+    })
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q6k_repacked_x8_fallback_cases_match_existing_kernel() -> Result<()> {
+    with_q6k_repack_env(false, || {
+        assert_q6k_matmul_matches_existing_kernel(1, 512, 16, 1e-4)
+    })?;
+    with_q6k_repack_env(true, || {
+        assert_q6k_matmul_matches_existing_kernel(1, 512, 10, 1e-4)
+    })
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+#[test]
+fn quantized_matmul_q6k_forward_f32_into_matches_forward() -> Result<()> {
+    with_q6k_repack_env(true, || {
+        let cpu = &Device::Cpu;
+        let (m, k, n) = (1, 512, 16);
+        let (lhs, rhs, _mm) = get_random_tensors(m, k, n, cpu)?;
+        let lhs_flat = lhs.flatten_all()?.to_vec1::<f32>()?;
+        let rhs = quantized::QTensor::quantize(&rhs, GgmlDType::Q6K)?;
+        let rhs = quantized::QMatMul::from_qtensor(rhs)?;
+
+        let expected = rhs.forward(&lhs)?.flatten_all()?.to_vec1::<f32>()?;
+        let mut actual = vec![0f32; m * n];
+        let shape = rhs.forward_f32_into(&lhs, &mut actual)?;
+        assert_eq!(shape.dims(), [m, n]);
+        assert_eq!(actual, expected);
+
+        actual.fill(0.0);
+        let out_n = rhs.forward_f32_slice_into(&lhs_flat, m, k, &mut actual)?;
+        assert_eq!(out_n, n);
+        assert_eq!(actual, expected);
+        Ok(())
+    })
+}
+
 #[test]
 fn quantized_matmul_q6k() -> Result<()> {
     use k_quants::BlockQ6K;
@@ -1374,6 +1918,12 @@ fn quantized_matmul_q6k() -> Result<()> {
 
     ggml_matmul_error_test::<BlockQ6K>()?;
     Ok(())
+}
+
+#[test]
+fn quantized_matmul_q6k_decode_shape() -> Result<()> {
+    let cpu = &Device::Cpu;
+    test_matmul(cpu, (1, 1, 1024, 3072), GgmlDType::Q6K)
 }
 
 #[test]

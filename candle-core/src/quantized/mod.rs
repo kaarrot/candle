@@ -33,12 +33,51 @@ mod cuda {
 
 #[cfg(target_feature = "neon")]
 pub mod neon;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+mod q4k_repack;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+mod q6k_repack;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+mod q8k_repack;
 #[cfg(target_feature = "simd128")]
 pub mod simd128;
 pub mod utils;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+mod worker_pool;
 use half::{bf16, f16};
 
 pub use k_quants::GgmlType;
+
+pub fn dump_q4k_repack_profile() {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    q4k_repack::dump_profile();
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    q6k_repack::dump_profile();
+}
 
 fn as_t_slice<T>(data: Cow<'_, [u8]>) -> &[T] {
     let size = std::mem::size_of::<T>();
@@ -59,6 +98,24 @@ fn as_t_slice<T>(data: Cow<'_, [u8]>) -> &[T] {
 pub struct QTensor {
     storage: QStorage,
     shape: Shape,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    repacked_q4k_x8: Option<std::sync::Arc<q4k_repack::RepackedQ4Kx8>>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    repacked_q4k_mlp: Option<std::sync::Arc<q4k_repack::RepackedQ4KMlp>>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    repacked_q6k_x8: Option<std::sync::Arc<q6k_repack::RepackedQ6Kx8>>,
 }
 
 impl Device {
@@ -233,6 +290,20 @@ impl QStorage {
         }
     }
 
+    fn dequantize_blocks_into(
+        &self,
+        block_start: usize,
+        block_count: usize,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            QStorage::Cpu(storage) => {
+                storage.dequantize_blocks_into(block_start, block_count, dst)
+            }
+            _ => crate::bail!("dequantize_blocks_into only supported for CPU storage"),
+        }
+    }
+
     fn data(&self) -> Result<Cow<'_, [u8]>> {
         match self {
             QStorage::Cpu(storage) => {
@@ -268,6 +339,18 @@ impl QStorage {
             QStorage::Metal(_) | QStorage::Cpu(_) => {
                 crate::bail!("not implemented");
             }
+        }
+    }
+
+    /// Release the underlying quantized blocks of a CPU-resident QStorage.
+    /// After this call, dispatch paths that read self.data() or invoke
+    /// matmul_t on the original storage will see an empty buffer, so the
+    /// caller must guarantee no such path is reachable (e.g. a repacked
+    /// copy now owns every consumer). No-op for Metal / Cuda variants.
+    #[doc(hidden)]
+    pub fn release_blocks(&mut self) {
+        if let QStorage::Cpu(storage) = self {
+            storage.release_blocks();
         }
     }
 }
@@ -421,6 +504,22 @@ pub trait QuantizedType: Send + Sync {
     fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()>;
     fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()>;
     fn dequantize(&self, elem_count: usize) -> Result<CpuStorage>;
+    /// Dequantize a contiguous range of blocks into a caller-provided f32
+    /// slice. `dst.len()` must equal `block_count * block_size()`.
+    fn dequantize_blocks_into(
+        &self,
+        block_start: usize,
+        block_count: usize,
+        dst: &mut [f32],
+    ) -> Result<()>;
+    /// Drop the underlying quantized blocks, leaving the storage empty.
+    /// Used to release the original Q-blocks once a faster repacked
+    /// representation owns every dispatch path. After release, all
+    /// dispatch methods that read from the original blocks
+    /// (matmul_t, matmul_t_f16, dequantize, as_ptr) will return
+    /// uninitialized/zero-sized results; callers must ensure no such
+    /// path is reachable before invoking.
+    fn release_blocks(&mut self);
     fn storage_size_in_bytes(&self) -> usize;
     fn as_ptr(&self) -> *const u8;
     fn block_size(&self) -> usize;
@@ -465,6 +564,41 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         Ok(CpuStorage::F32(ys))
     }
 
+    fn dequantize_blocks_into(
+        &self,
+        block_start: usize,
+        block_count: usize,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        let expected = block_count.checked_mul(T::BLCK_SIZE).ok_or_else(|| {
+            crate::Error::Msg("block count overflow in dequantize_blocks_into".to_string())
+        })?;
+        if dst.len() != expected {
+            crate::bail!(
+                "dst length {} mismatched with {} blocks * {} elems",
+                dst.len(),
+                block_count,
+                T::BLCK_SIZE
+            )
+        }
+        let end = block_start.checked_add(block_count).ok_or_else(|| {
+            crate::Error::Msg("block range overflow in dequantize_blocks_into".to_string())
+        })?;
+        if end > self.len() {
+            crate::bail!(
+                "block range {block_start}..{end} out of bounds for {} blocks",
+                self.len()
+            )
+        }
+        T::to_float(&self.as_slice()[block_start..end], dst);
+        Ok(())
+    }
+
+    fn release_blocks(&mut self) {
+        self.clear();
+        self.shrink_to_fit();
+    }
+
     fn storage_size_in_bytes(&self) -> usize {
         self.len() * std::mem::size_of::<T>()
     }
@@ -498,7 +632,84 @@ impl QTensor {
     pub fn new<S: Into<Shape>>(storage: QStorage, shape: S) -> Result<Self> {
         let shape = shape.into();
         check_shape(&shape, storage.block_size())?;
-        Ok(Self { storage, shape })
+        let qtensor = Self {
+            storage,
+            shape,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                target_feature = "fma"
+            ))]
+            repacked_q4k_x8: None,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                target_feature = "fma"
+            ))]
+            repacked_q4k_mlp: None,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                target_feature = "fma"
+            ))]
+            repacked_q6k_x8: None,
+        };
+        qtensor.with_repacked_q4k_x8()
+    }
+
+    fn with_repacked_q4k_x8(self) -> Result<Self> {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        ))]
+        {
+            let mut qtensor = self;
+            if std::env::var_os("CANDLE_DISABLE_Q4K_REPACK").is_none() {
+                if q4k_mlp_repack_policy_enabled(&qtensor) {
+                    qtensor.repacked_q4k_mlp =
+                        q4k_repack::RepackedQ4KMlp::maybe_from_qtensor(&qtensor)?
+                            .map(std::sync::Arc::new);
+                }
+                qtensor.repacked_q4k_x8 = q4k_repack::RepackedQ4Kx8::maybe_from_qtensor(&qtensor)?
+                    .map(std::sync::Arc::new);
+            }
+            if std::env::var_os("CANDLE_DISABLE_Q6K_REPACK").is_none()
+                && q6k_repack_policy_enabled(&qtensor)
+            {
+                qtensor.repacked_q6k_x8 = q6k_repack::RepackedQ6Kx8::maybe_from_qtensor(&qtensor)?
+                    .map(std::sync::Arc::new);
+            }
+            // Optionally drop the original Q-blocks once a repack covers
+            // the m=1 dispatch path. forward_f32_slice_into prefers the
+            // repacks unconditionally for Q4_K x8 and Q6_K x8, and only
+            // falls through to self.storage when no repack matched. For
+            // Llama-style inference the originals become dead weight
+            // (~half the model size for Q4_K-heavy models like Llama 3.2
+            // 3B Q4_K_M).
+            //
+            // Disabled by default because QTensor::dequantize() and raw
+            // data() still read from self.storage, and downstream code
+            // (including this crate's imatrix tests) can rely on those
+            // paths. Opt in with CANDLE_RELEASE_QSTORAGE=1 when the
+            // memory saving matters more than the full-tensor dequant.
+            if std::env::var_os("CANDLE_RELEASE_QSTORAGE").is_some()
+                && (qtensor.repacked_q4k_mlp.is_some()
+                    || qtensor.repacked_q4k_x8.is_some()
+                    || qtensor.repacked_q6k_x8.is_some())
+            {
+                qtensor.storage.release_blocks();
+            }
+            Ok(qtensor)
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        )))]
+        {
+            Ok(self)
+        }
     }
 
     pub fn quantize(src: &Tensor, dtype: GgmlDType) -> Result<Self> {
@@ -515,10 +726,7 @@ impl QTensor {
         }
         let mut storage = src.device().qzeros(elem_count, dtype)?;
         storage.quantize(&src.storage())?;
-        Ok(Self {
-            storage,
-            shape: shape.clone(),
-        })
+        Self::new(storage, shape.clone())
     }
 
     pub fn quantize_imatrix(
@@ -550,10 +758,7 @@ impl QTensor {
         }
         let mut storage = src.device().qzeros(elem_count, dtype)?;
         storage.quantize_imatrix(&src.storage(), imatrix_weights, n_per_row)?;
-        Ok(Self {
-            storage,
-            shape: shape.clone(),
-        })
+        Self::new(storage, shape.clone())
     }
 
     /// Quantize `src` (currently on the CPU) to a QTensor on `dev`
@@ -593,10 +798,7 @@ impl QTensor {
         // storage is on the `dev`, src is on `cpu`
         let mut storage = dev.qzeros(elem_count, dtype)?;
         storage.quantize_imatrix_onto(&src.storage(), imatrix_weights, n_per_row)?;
-        Ok(Self {
-            storage,
-            shape: shape.clone(),
-        })
+        Self::new(storage, shape.clone())
     }
 
     /// Quantize `src` (currently on the CPU) to a QTensor on `dev`
@@ -621,10 +823,7 @@ impl QTensor {
         // storage is on the `dev`, src is on `cpu`
         let mut storage = dev.qzeros(elem_count, dtype)?;
         storage.quantize_onto(&src.storage())?;
-        Ok(Self {
-            storage,
-            shape: shape.clone(),
-        })
+        Self::new(storage, shape.clone())
     }
 
     pub fn dtype(&self) -> GgmlDType {
@@ -641,6 +840,32 @@ impl QTensor {
 
     pub fn shape(&self) -> &Shape {
         &self.shape
+    }
+
+    /// Dequantize a single row of a 2D quantized tensor into `dst`. The row's
+    /// width (the tensor's last dimension) must be a multiple of the dtype's
+    /// block size and equal `dst.len()`. Lets callers (e.g. embedding lookup)
+    /// avoid materialising the full dequantized matrix.
+    pub fn dequantize_row_into_f32(&self, row: usize, dst: &mut [f32]) -> Result<()> {
+        let (vocab_size, row_width) = self.shape.dims2()?;
+        if row >= vocab_size {
+            crate::bail!("row {row} out of bounds for {vocab_size} rows")
+        }
+        if dst.len() != row_width {
+            crate::bail!(
+                "dst length {} mismatched with row width {row_width}",
+                dst.len()
+            )
+        }
+        let block_size = self.dtype().block_size();
+        if !row_width.is_multiple_of(block_size) {
+            crate::bail!(
+                "row width {row_width} is not a multiple of block size {block_size}"
+            )
+        }
+        let blocks_per_row = row_width / block_size;
+        self.storage
+            .dequantize_blocks_into(row * blocks_per_row, blocks_per_row, dst)
     }
 
     pub fn dequantize(&self, device: &Device) -> Result<Tensor> {
@@ -721,6 +946,437 @@ impl QTensor {
     )> {
         self.storage.device_ptr_with_guard(stream)
     }
+
+    #[doc(hidden)]
+    pub fn is_f32_slice_eligible(&self) -> bool {
+        matches!(&self.storage, QStorage::Cpu(_)) && self.shape.rank() == 2
+    }
+
+    #[doc(hidden)]
+    pub fn forward_f32_into(&self, xs: &Tensor, dst: &mut [f32]) -> Result<Shape> {
+        let (storage, layout) = xs.storage_and_layout();
+        if !layout.is_contiguous() {
+            crate::bail!("input tensor is not contiguous {layout:?}")
+        }
+        let src_shape = layout.shape();
+        if src_shape.rank() < 2 {
+            crate::bail!("input tensor has only one dimension {layout:?}")
+        }
+
+        let mut dst_shape = src_shape.dims().to_vec();
+        let last_k = dst_shape.pop().unwrap();
+        let (n, k) = self.shape.dims2()?;
+        if last_k != k {
+            crate::bail!("input tensor {layout:?} incompatible with {:?}", self.shape)
+        }
+        dst_shape.push(n);
+        let dst_shape = Shape::from(dst_shape);
+        if dst.len() != dst_shape.elem_count() {
+            crate::bail!(
+                "output slice length {} incompatible with destination shape {dst_shape:?}",
+                dst.len()
+            )
+        }
+
+        let storage = match &*storage {
+            Storage::Cpu(storage) => storage,
+            _ => crate::bail!("forward_f32_into expects a CPU input tensor"),
+        };
+        if storage.dtype() != DType::F32 {
+            crate::bail!("forward_f32_into expects an f32 input tensor")
+        }
+        let slice = storage.as_slice::<f32>()?;
+        let slice = &slice[layout.start_offset()..layout.start_offset() + src_shape.elem_count()];
+        self.forward_f32_slice_into(slice, dst_shape.elem_count() / n, k, dst)?;
+        Ok(dst_shape)
+    }
+
+    #[doc(hidden)]
+    pub fn forward_f32_slice_into(
+        &self,
+        lhs: &[f32],
+        m: usize,
+        k: usize,
+        dst: &mut [f32],
+    ) -> Result<usize> {
+        let (n, weight_k) = self.shape.dims2()?;
+        if k != weight_k {
+            crate::bail!(
+                "input dim {k} incompatible with quantized weight {:?}",
+                self.shape
+            )
+        }
+        if lhs.len() != m * k {
+            crate::bail!(
+                "input slice length {} incompatible with ({m}, {k})",
+                lhs.len()
+            )
+        }
+        if dst.len() != m * n {
+            crate::bail!(
+                "output slice length {} incompatible with ({m}, {n})",
+                dst.len()
+            )
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        ))]
+        {
+            if let Some(repacked) = self.repacked_q4k_mlp.as_ref() {
+                if repacked.should_use_for_m(m) {
+                    repacked.forward_f32_slice_into(lhs, m, dst)?;
+                    return Ok(n);
+                }
+            }
+            if let Some(repacked) = self.repacked_q6k_x8.as_ref() {
+                if repacked.should_use_for_m(m) {
+                    repacked.forward_f32_slice_into(lhs, m, dst)?;
+                    return Ok(n);
+                }
+            }
+            if let Some(repacked) = self.repacked_q4k_x8.as_ref() {
+                repacked.forward_f32_slice_into(lhs, m, dst)?;
+                return Ok(n);
+            }
+        }
+
+
+        let self_storage = match &self.storage {
+            QStorage::Cpu(storage) => storage,
+            QStorage::Metal(_) | QStorage::Cuda(_) => {
+                crate::bail!("forward_f32_slice_into expects CPU quantized storage")
+            }
+        };
+        self_storage.matmul_t((m, k, n), lhs, dst)?;
+        Ok(n)
+    }
+
+    #[doc(hidden)]
+    pub fn forward_q4k_mlp_pair_f32_slice_into(
+        &self,
+        other: &Self,
+        lhs: &[f32],
+        m: usize,
+        k: usize,
+        dst: &mut [f32],
+        other_dst: &mut [f32],
+    ) -> Result<bool> {
+        if lhs.len() != m * k {
+            crate::bail!(
+                "input slice length {} incompatible with paired ({m}, {k})",
+                lhs.len()
+            )
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        ))]
+        {
+            let (n, weight_k) = self.shape.dims2()?;
+            let (other_n, other_k) = other.shape.dims2()?;
+            if m != 1 || k != weight_k || k != other_k || n != other_n || (n, k) != (8192, 3072) {
+                return Ok(false);
+            }
+            if dst.len() != n || other_dst.len() != other_n {
+                crate::bail!(
+                    "output slice lengths ({}, {}) incompatible with paired ({m}, {n})",
+                    dst.len(),
+                    other_dst.len()
+                )
+            }
+            let Some(repacked) = self.repacked_q4k_mlp.as_ref() else {
+                return Ok(false);
+            };
+            let Some(other_repacked) = other.repacked_q4k_mlp.as_ref() else {
+                return Ok(false);
+            };
+            repacked.forward_pair_f32_slice_into(other_repacked, lhs, m, dst, other_dst)?;
+            Ok(true)
+        }
+
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        )))]
+        {
+            let _ = (other, dst, other_dst);
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+fn q6k_repack_policy_enabled(qtensor: &QTensor) -> bool {
+    if qtensor.dtype() != GgmlDType::Q6K || !qtensor.device().is_cpu() {
+        return false;
+    }
+    let Ok((n, k)) = qtensor.shape().dims2() else {
+        return false;
+    };
+    q6k_repack_shape_policy_enabled(n, k)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+fn q4k_mlp_repack_policy_enabled(qtensor: &QTensor) -> bool {
+    if qtensor.dtype() != GgmlDType::Q4K || !qtensor.device().is_cpu() {
+        return false;
+    }
+    let Ok((n, k)) = qtensor.shape().dims2() else {
+        return false;
+    };
+    q4k_mlp_repack_shape_policy_enabled(n, k)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+fn q4k_mlp_repack_shape_policy_enabled(n: usize, k: usize) -> bool {
+    std::env::var_os("CANDLE_FORCE_Q4K_MLP_REPACK").is_some()
+        || q4k_mlp_repack_default_eligible_shape(n, k)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+fn q4k_mlp_repack_default_eligible_shape(n: usize, k: usize) -> bool {
+    // Default-enable the Llama 3.2 3B gate/up and ffn_down decode shapes.
+    matches!((n, k), (8192, 3072) | (3072, 8192))
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+fn q6k_repack_shape_policy_enabled(n: usize, k: usize) -> bool {
+    std::env::var_os("CANDLE_FORCE_Q6K_REPACK").is_some() || q6k_repack_default_eligible_shape(n, k)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+fn q6k_repack_default_eligible_shape(n: usize, k: usize) -> bool {
+    n % 8 == 0 && k % 256 == 0 && n <= 8192
+}
+
+#[cfg(test)]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+mod tests {
+    use super::*;
+
+    static Q6K_REPACK_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static Q4K_MLP_REPACK_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        old_force: Option<std::ffi::OsString>,
+    }
+
+    struct Q4KMlpEnvGuard {
+        old_force: Option<std::ffi::OsString>,
+        old_disable: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn force_q6k_repack(enabled: bool) -> Self {
+            let old_force = std::env::var_os("CANDLE_FORCE_Q6K_REPACK");
+            if enabled {
+                std::env::set_var("CANDLE_FORCE_Q6K_REPACK", "1");
+            } else {
+                std::env::remove_var("CANDLE_FORCE_Q6K_REPACK");
+            }
+            Self { old_force }
+        }
+    }
+
+    impl Q4KMlpEnvGuard {
+        fn set(force: bool, disable_q4k_repack: bool) -> Self {
+            let old_force = std::env::var_os("CANDLE_FORCE_Q4K_MLP_REPACK");
+            let old_disable = std::env::var_os("CANDLE_DISABLE_Q4K_REPACK");
+            if force {
+                std::env::set_var("CANDLE_FORCE_Q4K_MLP_REPACK", "1");
+            } else {
+                std::env::remove_var("CANDLE_FORCE_Q4K_MLP_REPACK");
+            }
+            if disable_q4k_repack {
+                std::env::set_var("CANDLE_DISABLE_Q4K_REPACK", "1");
+            } else {
+                std::env::remove_var("CANDLE_DISABLE_Q4K_REPACK");
+            }
+            Self {
+                old_force,
+                old_disable,
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(old) = self.old_force.as_ref() {
+                std::env::set_var("CANDLE_FORCE_Q6K_REPACK", old);
+            } else {
+                std::env::remove_var("CANDLE_FORCE_Q6K_REPACK");
+            }
+        }
+    }
+
+    impl Drop for Q4KMlpEnvGuard {
+        fn drop(&mut self) {
+            if let Some(old) = self.old_force.as_ref() {
+                std::env::set_var("CANDLE_FORCE_Q4K_MLP_REPACK", old);
+            } else {
+                std::env::remove_var("CANDLE_FORCE_Q4K_MLP_REPACK");
+            }
+            if let Some(old) = self.old_disable.as_ref() {
+                std::env::set_var("CANDLE_DISABLE_Q4K_REPACK", old);
+            } else {
+                std::env::remove_var("CANDLE_DISABLE_Q4K_REPACK");
+            }
+        }
+    }
+
+    fn q6k_qtensor(n: usize, k: usize) -> Result<QTensor> {
+        let block = BlockQ6K::zeros();
+        let storage = QStorage::Cpu(Box::new(vec![block; n * k / BlockQ6K::BLCK_SIZE]));
+        QTensor::new(storage, (n, k))
+    }
+
+    fn q4k_qtensor(n: usize, k: usize) -> Result<QTensor> {
+        let block = BlockQ4K::zeros();
+        let storage = QStorage::Cpu(Box::new(vec![block; n * k / BlockQ4K::BLCK_SIZE]));
+        QTensor::new(storage, (n, k))
+    }
+
+    #[test]
+    fn q4k_mlp_repack_default_policy_only_enables_llama_mlp_decode_shapes() {
+        let _lock = Q4K_MLP_REPACK_TEST_ENV_LOCK.lock().unwrap();
+        let _env = Q4KMlpEnvGuard::set(false, false);
+        assert!(q4k_mlp_repack_shape_policy_enabled(8192, 3072));
+        assert!(q4k_mlp_repack_shape_policy_enabled(3072, 8192));
+        for (n, k) in [(3072, 3072), (128256, 3072), (8192, 4096)] {
+            assert!(
+                !q4k_mlp_repack_shape_policy_enabled(n, k),
+                "Q4_K MLP shape ({n}, {k}) should not be default-enabled"
+            );
+        }
+    }
+
+    #[test]
+    fn q4k_mlp_repack_force_policy_enables_structural_shapes() {
+        let _lock = Q4K_MLP_REPACK_TEST_ENV_LOCK.lock().unwrap();
+        let _env = Q4KMlpEnvGuard::set(true, false);
+        assert!(q4k_mlp_repack_shape_policy_enabled(16, 512));
+        assert!(q4k_mlp_repack_shape_policy_enabled(10, 512));
+    }
+
+    #[test]
+    fn q4k_mlp_repack_construction_respects_force_and_disable() -> Result<()> {
+        let _lock = Q4K_MLP_REPACK_TEST_ENV_LOCK.lock().unwrap();
+        let _env = Q4KMlpEnvGuard::set(true, false);
+        let forced = q4k_qtensor(16, 512)?;
+        assert!(forced.repacked_q4k_mlp.is_some());
+        assert!(forced.repacked_q4k_x8.is_some());
+        drop(_env);
+
+        let _env = Q4KMlpEnvGuard::set(true, false);
+        let fallback = q4k_qtensor(10, 512)?;
+        assert!(fallback.repacked_q4k_mlp.is_none());
+        assert!(fallback.repacked_q4k_x8.is_none());
+        drop(_env);
+
+        let _env = Q4KMlpEnvGuard::set(true, true);
+        let disabled = q4k_qtensor(16, 512)?;
+        assert!(disabled.repacked_q4k_mlp.is_none());
+        assert!(disabled.repacked_q4k_x8.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn q4k_mlp_pair_forward_returns_false_for_unsupported_shape() -> Result<()> {
+        let _lock = Q4K_MLP_REPACK_TEST_ENV_LOCK.lock().unwrap();
+        let _env = Q4KMlpEnvGuard::set(true, false);
+        let gate = QMatMul::from_qtensor(q4k_qtensor(16, 512)?)?;
+        let up = QMatMul::from_qtensor(q4k_qtensor(16, 512)?)?;
+        let lhs = vec![0f32; 512];
+        let mut gate_dst = vec![0f32; 16];
+        let mut up_dst = vec![0f32; 16];
+        let used_pair = gate.forward_q4k_mlp_pair_f32_slice_into(
+            &up,
+            &lhs,
+            1,
+            512,
+            &mut gate_dst,
+            &mut up_dst,
+        )?;
+        assert!(!used_pair);
+        Ok(())
+    }
+
+    #[test]
+    fn q6k_repack_default_policy_enables_eligible_shapes() {
+        let _lock = Q6K_REPACK_TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::force_q6k_repack(false);
+        for (n, k) in [(3072, 8192), (1024, 3072)] {
+            assert!(
+                q6k_repack_shape_policy_enabled(n, k),
+                "Q6_K shape ({n}, {k}) should be enabled by default"
+            );
+        }
+        // Large n exceeds the default cap of 8192
+        assert!(
+            !q6k_repack_shape_policy_enabled(128256, 3072),
+            "Q6_K output projection (n=128256) should be generic by default"
+        );
+    }
+
+    #[test]
+    fn q6k_repack_force_policy_enables_decode_shapes() {
+        let _lock = Q6K_REPACK_TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::force_q6k_repack(true);
+        for (n, k) in [(3072, 8192), (128256, 3072), (1024, 3072)] {
+            assert!(
+                q6k_repack_shape_policy_enabled(n, k),
+                "Q6_K shape ({n}, {k}) should be force-enabled"
+            );
+        }
+    }
+
+    #[test]
+    fn q6k_repack_construction_enabled_by_default_for_eligible_shapes() -> Result<()> {
+        let _lock = Q6K_REPACK_TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::force_q6k_repack(false);
+        // n=16 % 8 == 0, k=512 % 256 == 0 → eligible by default
+        let default_eligible = q6k_qtensor(16, 512)?;
+        assert!(default_eligible.repacked_q6k_x8.is_some());
+
+        // n=10 % 8 != 0 → not eligible
+        let ineligible = q6k_qtensor(10, 512)?;
+        assert!(ineligible.repacked_q6k_x8.is_none());
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -799,6 +1455,58 @@ impl QMatMul {
             _ => {
                 panic!("Not implemented!")
             }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn is_f32_slice_eligible(&self) -> bool {
+        match self {
+            Self::QTensor(t) => t.is_f32_slice_eligible(),
+            Self::Tensor(_) | Self::TensorF16(_) => false,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn forward_f32_into(&self, xs: &Tensor, dst: &mut [f32]) -> Result<Shape> {
+        match self {
+            Self::QTensor(t) => t.forward_f32_into(xs, dst),
+            Self::Tensor(_) | Self::TensorF16(_) => {
+                crate::bail!("forward_f32_into only supports quantized CPU weights")
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn forward_f32_slice_into(
+        &self,
+        lhs: &[f32],
+        m: usize,
+        k: usize,
+        dst: &mut [f32],
+    ) -> Result<usize> {
+        match self {
+            Self::QTensor(t) => t.forward_f32_slice_into(lhs, m, k, dst),
+            Self::Tensor(_) | Self::TensorF16(_) => {
+                crate::bail!("forward_f32_slice_into only supports quantized CPU weights")
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn forward_q4k_mlp_pair_f32_slice_into(
+        &self,
+        other: &Self,
+        lhs: &[f32],
+        m: usize,
+        k: usize,
+        dst: &mut [f32],
+        other_dst: &mut [f32],
+    ) -> Result<bool> {
+        match (self, other) {
+            (Self::QTensor(t), Self::QTensor(other)) => {
+                t.forward_q4k_mlp_pair_f32_slice_into(other, lhs, m, k, dst, other_dst)
+            }
+            _ => Ok(false),
         }
     }
 }
@@ -891,7 +1599,31 @@ impl crate::CustomOp1 for QTensor {
 impl crate::Module for QMatMul {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
-            Self::QTensor(t) => xs.apply_op1_no_bwd(t.as_ref()),
+            Self::QTensor(t) => {
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "fma"
+                ))]
+                if xs.device().is_cpu() {
+                    if xs.dtype() == DType::F32 {
+                        if let Some(repacked) = t.repacked_q4k_mlp.as_ref() {
+                            if repacked.should_use_for_shape(xs.shape()) {
+                                return repacked.forward(xs);
+                            }
+                        }
+                        if let Some(repacked) = t.repacked_q6k_x8.as_ref() {
+                            if repacked.should_use_for_shape(xs.shape()) {
+                                return repacked.forward(xs);
+                            }
+                        }
+                    }
+                    if let Some(repacked) = t.repacked_q4k_x8.as_ref() {
+                        return repacked.forward(xs);
+                    }
+                }
+                xs.apply_op1_no_bwd(t.as_ref())
+            }
             Self::Tensor(w) => {
                 let w = match *xs.dims() {
                     [b1, b2, _, _] => w.broadcast_left((b1, b2))?.t()?,

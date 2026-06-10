@@ -12,6 +12,8 @@ use rayon::prelude::*;
 // Default to QK_K 256 rather than 64.
 pub const QK_K: usize = 256;
 pub const K_SCALE_SIZE: usize = 12;
+// Decode matvecs at 1024/3072 columns are faster here without Rayon setup.
+const MIN_PAR_MATVEC_COLS: usize = 4096;
 
 pub const QK4_0: usize = 32;
 pub const QK4_1: usize = 32;
@@ -2229,7 +2231,8 @@ impl GgmlType for BlockQ8K {
             }
             if amax == 0f32 {
                 y.d = 0f32;
-                y.qs.fill(0)
+                y.qs.fill(0);
+                y.bsums.fill(0);
             } else {
                 let iscale = -128f32 / max;
                 for (j, q) in y.qs.iter_mut().enumerate() {
@@ -2297,21 +2300,61 @@ pub fn matmul<T: GgmlType>(
         }
     }
 
+    if m == 1 {
+        matmul_row::<T>(k, k_in_blocks, n, &lhs_b, rhs_t, dst);
+        return Ok(());
+    }
+
     for row_idx in 0..m {
         let lhs_row = &lhs_b[row_idx * k_in_blocks..(row_idx + 1) * k_in_blocks];
         let dst_row = &mut dst[row_idx * n..(row_idx + 1) * n];
 
+        matmul_row::<T>(k, k_in_blocks, n, lhs_row, rhs_t, dst_row);
+    }
+    Ok(())
+}
+
+fn matmul_row<T: GgmlType>(
+    k: usize,
+    k_in_blocks: usize,
+    n: usize,
+    lhs_row: &[T::VecDotType],
+    rhs_t: &[T],
+    dst_row: &mut [f32],
+) {
+    debug_assert_eq!(lhs_row.len(), k_in_blocks);
+    debug_assert_eq!(dst_row.len(), n);
+    // Q6_K ffn_down decode matvecs use n=3072,k=8192; each column has enough
+    // work that parallelizing below the generic 4096-column cutoff pays off.
+    let min_par_cols = if T::DTYPE == GgmlDType::Q6K && k >= 8192 {
+        1024
+    } else {
+        MIN_PAR_MATVEC_COLS
+    };
+    if n < min_par_cols {
+        for (col_idx, dst) in dst_row.iter_mut().enumerate() {
+            let rhs_col = &rhs_t[col_idx * k_in_blocks..(col_idx + 1) * k_in_blocks];
+            *dst = T::vec_dot(k, rhs_col, lhs_row);
+        }
+    } else {
+        // Very wide Q6_K decode matvecs, especially the Llama output projection
+        // (n ~= vocab size), do enough work per output slice that Rayon overhead
+        // is lower with coarse chunks. Smaller Q6_K rows keep the generic split.
+        let (min_len, max_len) = if T::DTYPE == GgmlDType::Q6K && n >= 32768 {
+            (16384, 65536)
+        } else {
+            (128, 512)
+        };
         dst_row
             .into_par_iter()
             .enumerate()
-            .with_min_len(128)
-            .with_max_len(512)
+            .with_min_len(min_len)
+            .with_max_len(max_len)
             .for_each(|(col_idx, dst)| {
                 let rhs_col = &rhs_t[col_idx * k_in_blocks..(col_idx + 1) * k_in_blocks];
                 *dst = T::vec_dot(k, rhs_col, lhs_row);
             });
     }
-    Ok(())
 }
 
 pub fn matmul_f16<T: GgmlType>(
