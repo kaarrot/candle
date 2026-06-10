@@ -660,14 +660,20 @@ impl QTensor {
                 qtensor.repacked_q6k_x8 = q6k_repack::RepackedQ6Kx8::maybe_from_qtensor(&qtensor)?
                     .map(std::sync::Arc::new);
             }
-            // Drop the original Q-blocks once a repack covers every dispatch
-            // path. forward_f32_slice_into prefers the repacks unconditionally,
-            // and only falls through to self.storage when no repack matched.
-            // If any repack slot is populated, the originals are dead weight
-            // (~half the model size for Q4_K-heavy models like Llama 3.2 3B
-            // Q4_K_M). Opt out with CANDLE_KEEP_QSTORAGE=1 if a downstream
-            // caller needs full-tensor dequantize() or raw data().
-            if std::env::var_os("CANDLE_KEEP_QSTORAGE").is_none()
+            // Optionally drop the original Q-blocks once a repack covers
+            // the m=1 dispatch path. forward_f32_slice_into prefers the
+            // repacks unconditionally for Q4_K x8 and Q6_K x8, and only
+            // falls through to self.storage when no repack matched. For
+            // Llama-style inference the originals become dead weight
+            // (~half the model size for Q4_K-heavy models like Llama 3.2
+            // 3B Q4_K_M).
+            //
+            // Disabled by default because QTensor::dequantize() and raw
+            // data() still read from self.storage, and downstream code
+            // (including this crate's imatrix tests) can rely on those
+            // paths. Opt in with CANDLE_RELEASE_QSTORAGE=1 when the
+            // memory saving matters more than the full-tensor dequant.
+            if std::env::var_os("CANDLE_RELEASE_QSTORAGE").is_some()
                 && (qtensor.repacked_q4k_mlp.is_some()
                     || qtensor.repacked_q4k_x8.is_some()
                     || qtensor.repacked_q6k_x8.is_some())
